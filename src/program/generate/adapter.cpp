@@ -443,6 +443,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.drafter_device = o.drafter_device;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
+    lreq.proj_edit = o.proj_edit;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.kv = o.kv;
     lreq.ple_io = o.ple_io;

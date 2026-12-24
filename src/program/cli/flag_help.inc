@@ -148,6 +148,8 @@
 "                       the N most routed by the shipped ranking takes 32, 64, 96 or 128 (default 32; 0 = all);\n"
 "                       one that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\n"
 "                       default and any negative N: sized by the card's free VRAM)\n"
+"  --proj-edit FILE     runtime rank-r output-projection edit (.npz or .safetensors) applied\n"
+"                       in FP32 after attn_output_b and ffn_down_shexp (zero disk mutation)\n"
 "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"
 "                       the target's own draw differs: faster, but NOT the exact sampling distribution\n"
 "                       (docs/precision/qwen38-flash-next.md#relaxed-drafting).\n"
