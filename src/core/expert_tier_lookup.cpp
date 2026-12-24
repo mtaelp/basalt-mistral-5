@@ -54,9 +54,11 @@ void ExpertTier::apply(const PeerMove& m) {
     core::PeerExperts* p = peers_[(size_t) m.card].get();   // m.slot is that card's local slot
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
-    ram_idx_[base + m.out] = m.place;
-    if (ram_idx_[base + m.in] >= 0) free_places_[(size_t) m.layer].push_back(ram_idx_[base + m.in]);
-    ram_idx_[base + m.in] = -1;
+    if (m.place >= 0) {
+        ram_idx_[base + m.out] = m.place;
+        if (ram_idx_[base + m.in] >= 0) free_places_[(size_t) m.layer].push_back(ram_idx_[base + m.in]);
+        ram_idx_[base + m.in] = -1;
+    }
     // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer.
     const int32_t ms = res_[base + m.in];
     if (ms >= 0) {
@@ -167,11 +169,13 @@ void ExpertTier::settle(bool drain_restore) {
 void ExpertTier::begin_token(int n_tokens) {
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
-    const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
-    if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
+    const int base_hl = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
+    const int half_life = base_hl > 0 ? base_hl : (peer_swap_ ? 256 : 0);
+    if (!looks_.empty() && half_life > 0 && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
+    peer_swaps_window_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }

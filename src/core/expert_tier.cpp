@@ -1,4 +1,5 @@
 // src/core/expert_tier.cpp - the routed-expert tiers.
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -517,40 +518,70 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     update_est_ram(plan_home_swaps(p.any_per_expert, est_ram_bytes, p.swap_ram_room));
     ram_places_ = 0;
     lead_on_ = false;
+    mirror_peer_ = false;
+    peer_mirror_ = false;
+    peer_swap_ = false;
     ram_home_.clear();
-    if (s_.lead_copies && homes_.main == 0 && !peers_.empty() && homes_.file == 0 && homes_.ram > 0 && ram_cap > homes_.ram) {
-        // Copies-only beside a second card: the card's copy slots past the RAM head would stay empty (a copy is made from
-        // RAM), so load_ram() also holds the hottest experts the second card homes, as many as the free RAM this start saw
-        // has room for beside the tier's own (a busy machine takes fewer, never fails the start). Such a RAM tier is packed
-        // at exact sizes, so the estimate is the bytes of the experts it holds, the same count the load makes.
+    bool want_mirror = false;
+    if (!peers_.empty() && homes_.peer > 0 && homes_.main == 0 && homes_.file == 0) {
+        int main_dev = device_;
+        if (main_dev < 0) cudaGetDevice(&main_dev);
+        bool any_no_p2p = false;
+        for (size_t c = 0; c < peers_.size(); ++c) {
+            const int pdev = peers_[c]->device();
+            const bool p2p_ok = core::enable_peer_access_pair(main_dev, pdev) &&
+                                core::enable_peer_access_pair(pdev, main_dev);
+            if (!p2p_ok) any_no_p2p = true;
+        }
+        const char* env_m = std::getenv("BASALT_PEER_RAM_MIRROR");
+        const bool force_off = env_m && env_m[0] == '0';
+        const bool force_on = env_m && env_m[0] == '1';
+        want_mirror = !force_off && (force_on || (s_.share_max_tokens == 0 && any_no_p2p)) &&
+                      s_.diag_tier_ram < 0 && !ram_given;
+    }
+    if (s_.lead_copies && homes_.main == 0 && !peers_.empty() && homes_.file == 0 && homes_.ram > 0 &&
+        (ram_cap > homes_.ram || want_mirror)) {
+        mirror_peer_ = want_mirror;
         uint64_t own = 0;
         for (int l = 0; l < n_layers_; ++l)
             for (int r = 0; r < n_expert_; ++r)
                 if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
                     own += blob_bytes_at(l, ranked(l, r));
-        // ram_cap > homes_.ram implies a discrete (non-unified) tier, so ram_avail_for(usable, homes_.main) is usable.
         const uint64_t room = core::ram_tier_room(usable, plan_extra + tier_extra, true);
-        const int cap = std::min(ram_cap, n_expert_);
+        const int cap = want_mirror ? n_expert_ : std::min(ram_cap, n_expert_);
         int most_base = 0;
         for (int l = 0; l < n_layers_; ++l) most_base = std::max(most_base, (int) base_n(l));
         const auto dup_bytes = [&](int places) {
             uint64_t sum = 0;
             for (int l = 0; l < n_layers_; ++l) {
-                const int n = core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, places);
+                const int dup_cap = mirror_peer_ ? n_expert_ : (int) base_n(l);
+                const int n = core::policy::lead_dup_in_layer(dup_cap, homes_.ram, homes_.peer, places);
                 for (int r = homes_.ram; r < homes_.ram + n; ++r) sum += blob_bytes_at(l, ranked(l, r));
             }
             return sum;
         };
-        const int want = std::min(cap, most_base);
+        const int want = std::min(cap, mirror_peer_ ? n_expert_ : most_base);
         const int fit = core::policy::lead_places_fit(homes_.ram, want, room > own ? room - own : 0, dup_bytes);
         const uint64_t dup = dup_bytes(fit);
         if (fit > homes_.ram) {
             ram_places_ = fit;
             lead_on_ = true;
+            peer_mirror_ = mirror_peer_ && fit >= homes_.ram + homes_.peer;
             const uint64_t was = est_ram_bytes;
             est_ram_bytes = own + dup;
             reads.planned_ram_bytes = reads.planned_ram_bytes - std::min(reads.planned_ram_bytes, was) + est_ram_bytes;
             ram_floor = eff_ram_reserve + plan_extra + tier_extra + core::pin_tracking_bytes(est_ram_bytes);
+        }
+        if (peer_mirror_) {
+            const char* env_sw = std::getenv("BASALT_PEER_SWAP");
+            peer_swap_ = env_sw && env_sw[0] == '1';
+            peer_swap_margin_ = 6;
+            peer_swap_cap_ = 1;
+            if (const char* env_mg = std::getenv("BASALT_PEER_SWAP_MARGIN"); env_mg && env_mg[0])
+                peer_swap_margin_ = std::max(1, std::atoi(env_mg));
+            if (const char* env_cp = std::getenv("BASALT_PEER_SWAP_CAP"); env_cp && env_cp[0])
+                peer_swap_cap_ = std::max(0, std::atoi(env_cp));
+            if (peer_swap_cap_ == 0) peer_swap_ = false;
         }
         if (fit < want)
             basalt::log::warn(s_.area.c_str(), "the free RAM holds %d of the %d places a layer the card's copy slots would take from RAM (%.1f GiB held beside the tier's own, %.1f GiB of room): the slots past them stay empty",
@@ -559,6 +590,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             basalt::log::info(s_.area.c_str(), "the card's copy slots fill from RAM for %d places a layer (%.1f GiB held in RAM beside the second card's homes)",
                               fit, (double) dup / 1073741824.0);
     }
+    if (s_.lead_copies && homes_.main == 0 && !peers_.empty() && homes_.file == 0) lead_on_ = true;
     if (lead_on_) {   // the experts only RAM homes: a lend and a take-back favour their copies, whose loss sends them to the CPU
         ram_home_.assign((size_t) n_layers_ * n_expert_, 0);
         for (int l = 0; l < n_layers_; ++l)
@@ -568,7 +600,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     }
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
-    if (core::policy::look_half_life(s_.victim_half_life, homes_, frozen()) > 0) looks_.assign(stamp_.size(), 0);
+    if (core::policy::look_half_life(s_.victim_half_life, homes_, frozen()) > 0 || peer_swap_) looks_.assign(stamp_.size(), 0);
     if (s_.learn_profile) profile_looks_.assign((size_t) n_layers_ * n_expert_, 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);

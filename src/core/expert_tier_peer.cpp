@@ -196,9 +196,15 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || exact_places(layer) || (peer_compact_ && has_per_expert(layer)) ||
-        (tiered_ram(layer) ? max_home_place_cap(layer) == 0 : free_places_[(size_t) layer].empty()))
+    if (homes_.peer == 0 || (peer_compact_ && has_per_expert(layer)))
         return false;
+    if (!peer_mirror_ && (exact_places(layer) ||
+                          (tiered_ram(layer) ? max_home_place_cap(layer) == 0 : free_places_[(size_t) layer].empty())))
+        return false;
+    if (peer_mirror_) {
+        for (const PeerMove& m : peer_moves_)
+            if (m.layer == layer) return false;
+    }
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     const int32_t slot = oldest_peer_slot(layer, oldest, best_looks);
@@ -209,7 +215,11 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const bool has_main = main_slot >= 0 && on_main != tick_;
     if (has_main && owner_[(size_t) main_slot] < 0) return false;   // fill a free main slot before evicting a peer home
     double main_gbps = 0.0, peer_gbps = 0.0;
-    const bool uniform = !has_per_expert(layer);
+    const int pdev = peers_.empty() || !peers_[0] ? -1 : peers_[0]->device();
+    int can1 = 0, can2 = 0;
+    const bool p2p_ok = device_ >= 0 && pdev >= 0 && cudaDeviceCanAccessPeer(&can1, device_, pdev) == cudaSuccess && can1 &&
+                        cudaDeviceCanAccessPeer(&can2, pdev, device_) == cudaSuccess && can2;
+    const bool uniform = p2p_ok && !has_per_expert(layer);
     if (uniform) peer_bandwidths(layer, main_gbps, peer_gbps);
     const float em = ema_main_.empty() ? 0.0f : ema_main_[(size_t) layer];
     const float ep = ema_peer_.empty() ? 0.0f : ema_peer_[(size_t) layer];
@@ -220,16 +230,52 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
         return false;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);
-    const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : s_.layers[(size_t) layer].blob_bytes;
-    const int32_t place = take_home_place(layer, e, out_bytes);
-    if (place < 0) return false;   // nowhere for the peer's home to go: it stays
+    const uint64_t out_bytes = peer_mirror_ ? 0 : (out_e >= 0 ? blob_bytes_at(layer, out_e) : s_.layers[(size_t) layer].blob_bytes);
+    const int32_t place = peer_mirror_ ? -1 : take_home_place(layer, e, out_bytes);
+    if (!peer_mirror_ && place < 0) return false;   // nowhere for the peer's home to go: it stays
+    uint8_t* to_ram = peer_mirror_ ? nullptr : place_ptr(layer, place);
     // `slot` is global (peer_owner_'s); the card is told its own number for it
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
-    peer_moves_.push_back({layer, e, out_e, local, place, place_ptr(layer, place), src, in_bytes, out_bytes});
+    peer_moves_.push_back({layer, e, out_e, local, place, to_ram, src, in_bytes, out_bytes});
     peer_moves_.back().card = peer_card_of(layer, rank);
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
+    return true;
+}
+
+bool ExpertTier::exchange_from_peer(int layer, int e) {
+    if (!peer_swap_ || !peer_mirror_ || homes_.main > 0 || homes_.peer <= 0 || looks_.empty()) return false;
+    if (peer_swaps_window_ >= peer_swap_cap_ || claims_ >= claim_cap_ || free_events_.empty()) return false;
+    const size_t base = (size_t) layer * n_expert_;
+    if (!pinned(layer, e) || !cuda_pinned(layer) || res_[base + e] >= 0) return false;
+    if (home_card(layer, e) < 0) return false;
+
+    const uint64_t in_bytes = blob_bytes_at(layer, e);
+    uint64_t best_stamp = ~0ull;
+    const int32_t vs = oldest_slot(layer, /*homes_too=*/false, best_stamp, in_bytes);
+    if (vs < 0 || best_stamp == tick_) return false;
+    const int32_t vo = owner_[(size_t) vs];
+    if (vo < 0 || vo == e || !pinned(layer, vo)) return false;
+
+    const uint64_t quiet_ticks = (uint64_t) std::max(n_layers_, 1) * 8ull;
+    if (stamp_[base + vo] > 0 && stamp_[base + vo] + quiet_ticks > tick_) return false;
+
+    const int lk_in = (int) looks_[base + e];
+    const int lk_out = (int) looks_[base + vo];
+    if (lk_in < lk_out + peer_swap_margin_) return false;
+
+    res_[base + vo] = -1;
+    owner_[(size_t) vs] = e;
+    busy_[(size_t) vs] = 1;
+    stamp_[base + e] = tick_;
+    const int ev = free_events_.back();
+    free_events_.pop_back();
+    ++promoted_;
+    ++claims_;
+    queue_.push_back({{layer, e, vs, ev, -1, -1}, const_cast<uint8_t*>(slot_ptr(vs)), blob_of(layer, e), nullptr, in_bytes, 0});
+    ++peer_swapped_;
+    ++peer_swaps_window_;
     return true;
 }
 

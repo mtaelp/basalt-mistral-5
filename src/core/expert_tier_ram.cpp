@@ -83,14 +83,24 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
-        int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
+        const int dup_cap = mirror_peer_ ? n_expert_ : (int) base_n(l);
+        int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer(dup_cap, homes_.ram, homes_.peer, ram_places_) : 0;
         double stripe_share = 0.0;
+        double rank_stripe = 0.0;
         const bool uniform = !peer_compact_ && !has_per_expert(l);
         if (uniform && !lead_on_ && homes_.peer > 0 && !peers_.empty()) {
             double main_gbps = 0.0, peer_gbps = 0.0;
             peer_bandwidths(l, main_gbps, peer_gbps);
             stripe_share = core::policy::peer_stripe_share(main_gbps, peer_gbps, uniform);
             if (stripe_share > 0.0) {
+                bool all_p2p = device_ >= 0;
+                for (size_t c = 0; c < peers_.size() && all_p2p; ++c) {
+                    int can1 = 0, can2 = 0;
+                    const int pdev = peers_[c] ? peers_[c]->device() : -1;
+                    all_p2p = pdev >= 0 && cudaDeviceCanAccessPeer(&can1, device_, pdev) == cudaSuccess && can1 &&
+                              cudaDeviceCanAccessPeer(&can2, pdev, device_) == cudaSuccess && can2;
+                }
+                if (all_p2p) rank_stripe = stripe_share;
                 if (split_.on() && split_.total() > 0) {
                     for (size_t c = 0; c < peers_.size() && c < split_.per.size(); ++c) {
                         if (split_.per[c] > 0) {
@@ -111,7 +121,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
+            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r, rank_stripe)) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {

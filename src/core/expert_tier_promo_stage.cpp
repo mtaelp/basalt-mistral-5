@@ -153,8 +153,23 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
     const bool pin_ok = cuda_pinned(layer);
     if (!pin_ok && promo_stage_ == nullptr) return;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;
+        if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;
         promote_pinned(layer, lk, i);
+    }
+    if (peer_swap_ && peer_swaps_window_ < peer_swap_cap_ && !looks_.empty()) {
+        const size_t base = (size_t) layer * n_expert_;
+        int best_e = -1;
+        int best_lk = -1;
+        for (int i = 0; i < lk.k; ++i) {
+            if (!lk.peer[i] || lk.fetched[i] || lk.dropped[i]) continue;
+            const int e = lk.experts[i];
+            const int cur = (int) looks_[base + e];
+            if (cur > best_lk) {
+                best_lk = cur;
+                best_e = e;
+            }
+        }
+        if (best_e >= 0) exchange_from_peer(layer, best_e);
     }
 }
 
@@ -163,14 +178,15 @@ void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
     // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
     if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
     if (pin_ok && move_to_peer(layer, lk.experts[i], lk.host[i])) return;
-    if (s_.admit_margin > 0 && vram_by_use()) {   // only an expert looked up enough more than its main-card victim
+    const int ram_margin = (s_.admit_margin > 0 && vram_by_use()) ? s_.admit_margin : (peer_swap_ ? 2 : 0);
+    if (ram_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
         uint64_t best = 0;
         const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
         const int32_t vs = oldest_slot(layer, /*homes_too=*/pin_ok, best, need);
         if (vs < 0 || best == tick_) return;
         const int32_t vo = owner_[(size_t) vs];
         const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-        if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return;
+        if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + ram_margin) return;
     }
     claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/pin_ok, /*whole=*/false, /*later=*/true);
 }
