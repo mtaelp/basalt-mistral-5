@@ -22,6 +22,7 @@
 #include "basalt/adapter/bank.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/places.hpp"
+#include "models/deepseek41/proj_edit.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -229,6 +230,8 @@ public:
     PromptHost& prompt_host() const { return prompt_host_; }
     /// The image encoders' cuBLAS handle, opened by the expert tier at load when images are on.
     VisionBlas& vision_blas() const { return vision_blas_; }
+    /// Applies the loaded runtime output-projection edit (if active and non-zero for `il`/`site`) in place on `y[T][n_embd]`.
+    void apply_proj_edit(int il, ProjEditSite site, float* y, int T, void* stream) const;
 
 private:
     friend struct Synthetic;   // adapter_parity.cpp: one layer without a pack
@@ -239,6 +242,8 @@ private:
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    /// Loads and uploads `--proj-edit` bases onto every active compute card.
+    bool load_proj_edit_device(const std::string& path, std::string& err);
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;
@@ -284,6 +289,7 @@ private:
     int experts_fd_ = -1;
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
+    ProjEditDevice proj_edit_;
 };
 
 /// Routes `T` normalized rows of layer `il`, dispatching BF16 (type 30) or F32 (type 0) gate weights identically.

@@ -682,6 +682,7 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
         adapt(il, {{At::Down, out}}, sh_h_, T, 0, stream);
     }
     adapt(il, {{At::DownAfter, out}}, out, T, 0, stream);
+    m_.apply_proj_edit(il, ProjEditSite::FfnSharedDown, out, T, stream);
     return true;
 }
 

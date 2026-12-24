@@ -318,6 +318,7 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `adapter` | entry only | a file, `{"file": FILE, "scale": S, "layers": [A, B], "mode": "add", "decode-only": true}` or a list | off | Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano and DeepSeek 4.1. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md)). |
+| `proj-edit` | entry or engine | file | off | DeepSeek-V4.1 only. **Changes output.** Runtime rank-r output-projection edit (`.npz` or `.safetensors`) applied in FP32 after `attn_output_b` and `ffn_down_shexp`. |
 
 ## Thinking in Responses output
 

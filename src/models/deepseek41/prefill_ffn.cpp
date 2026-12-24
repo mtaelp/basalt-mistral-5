@@ -725,6 +725,7 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
             ops_->adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
         }
         if (ops_) ops_->adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
+        m_.apply_proj_edit(il, ProjEditSite::FfnSharedDown, out + (size_t) t0 * n, nc, stream);
     }
     return true;
 }

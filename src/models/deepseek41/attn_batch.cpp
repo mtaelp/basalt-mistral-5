@@ -307,6 +307,7 @@ private:
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
         adapt(il, {{At::Out, out}}, oa_, S, stream);
         adapt(il, {{At::OutAfter, out}}, out, S, stream);
+        m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, S, stream);
         return true;
     }
 

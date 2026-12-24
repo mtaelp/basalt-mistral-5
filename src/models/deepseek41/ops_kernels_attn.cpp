@@ -237,6 +237,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
     adapt(il, {{At::Out, out}}, oa_, R, 0, stream);
     adapt(il, {{At::OutAfter, out}}, out, R, 0, stream);
+    m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, R, stream);
     return true;
 }
 
