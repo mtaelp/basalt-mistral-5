@@ -257,7 +257,8 @@ void mark_turn_anchor(std::vector<Checkpoint>& checks, int64_t to) {
 /// admission waits for its copy.
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
-                             std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1) {
+                             std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1,
+                             size_t slot_cap = basalt::program::conv_cache::kSlotCheckpoints) {
     std::vector<size_t> on, strides;   // the checkpoints on live's path, the strides apart
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
@@ -270,10 +271,12 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     std::stable_sort(strides.begin(), strides.end(), shorter);
     // the root and the longest ones; with an anchor past the root, one more
     const bool anchored = !on.empty() && std::any_of(on.begin() + 1, on.end(), [&](size_t i) { return checks[i].anchor; });
-    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (anchored ? 1 : 0);
     std::vector<size_t> keep;
-    if (!on.empty()) keep.push_back(on.front());
-    for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
+    if (slot_cap > 0) {
+        const size_t most = slot_cap + (anchored ? 1 : 0);
+        if (!on.empty()) keep.push_back(on.front());
+        for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
+    }
     // Optional media anchors share the existing checkpoint pool; pressure may evict them as usual.
     for (const size_t i : on)
         if (((int64_t) checks[i].ids.size() == media_a || (int64_t) checks[i].ids.size() == media_b) &&

@@ -746,6 +746,12 @@ int run_prompt_parts_test() {
         const std::vector<Ck> source{ck(40, P), ck(50, P), ck(90, T)};
         check(slot_root_checkpoint(source, &source[1], source[1].ids, no_imgs, below, same) == source.size(),
               "a conversation resumed in another slot takes no stride for its root");
+
+        std::vector<Ck> deep_chain{ck(10, R), ck(20, T), ck(30, T), ck(40, T), ck(50, T), ck(60, T), ck(70, T)}, deep_kept;
+        select_slot_checkpoints(deep_chain, std::vector<int32_t>(80, 1), same, deep_kept, -1, -1,
+                                basalt::program::conv_cache::slot_checkpoints(24));
+        check(lens(deep_kept) == L({10, 20, 30, 40, 50, 60, 70}) && deep_chain.empty(),
+              "raised --prompt-cache retains intermediate turn ends inside the slot for mid-conversation forking");
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

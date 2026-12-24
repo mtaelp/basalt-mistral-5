@@ -50,19 +50,27 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
 /// prompt again.
 constexpr size_t kSlotCheckpoints = 3;
 
+/// Per-slot checkpoint retention cap: stays at `kSlotCheckpoints` (3) for `--prompt-cache <= 6`, and scales with
+/// `--prompt-cache` when explicitly raised above 6 so multi-turn conversations can retain intermediate turn ends
+/// inside active/idle batch slots (still bounded by `--checkpoint-pool-mib`).
+constexpr size_t slot_checkpoints(int64_t prompt_cache) {
+    return prompt_cache <= 0 ? 0 : (prompt_cache > 6 ? (size_t) prompt_cache : kSlotCheckpoints);
+}
+
 /// The checkpoints inside long prompt parts (ConversationCheckpoint::kPeriodic) a chain keeps beside those, its deepest.
 /// They take only what the pool's other checkpoints leave (pool_most does not count them) and are the first to go.
 constexpr size_t kStrides = 4;
 
 /// The most checkpoints the chains can hold together.  `slots` 0: the solo chain alone, `prompt_cache`.  One slot: the
-/// solo chain and slot 0's kSlotCheckpoints (slot 0 is the solo session: no request sets the solo chain aside).  More
-/// slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, kSlotCheckpoints in
+/// solo chain and slot 0's slot_checkpoints (slot 0 is the solo session: no request sets the solo chain aside).  More
+/// slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, slot_checkpoints in
 /// every slot.
 inline size_t pool_most(int64_t prompt_cache, int64_t slots) {
     if (prompt_cache <= 0) return 0;
+    const size_t per_slot = slot_checkpoints(prompt_cache);
     if (slots <= 0) return (size_t) prompt_cache;
-    if (slots == 1) return (size_t) prompt_cache + kSlotCheckpoints;
-    return (size_t) (2 * (uint64_t) prompt_cache + kSlotCheckpoints * (uint64_t) slots);
+    if (slots == 1) return (size_t) prompt_cache + per_slot;
+    return (size_t) (2 * (uint64_t) prompt_cache + (uint64_t) per_slot * (uint64_t) slots);
 }
 /// The checkpoints every chain of a server holds together (the solo session's and every batch slot's) under a pool of
 /// `pool_bytes`: as many as it fits past the one a save fills before the least recently used leaves, and no more than

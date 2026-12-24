@@ -25,6 +25,7 @@ using basalt::program::conv_cache::eviction_victim;
 using basalt::program::conv_cache::pool_checkpoints;
 using basalt::program::conv_cache::pool_most;
 using basalt::program::conv_cache::pool_victim;
+using basalt::program::conv_cache::slot_checkpoints;
 
 namespace {
 int g_fail = 0;
@@ -78,6 +79,11 @@ int run_conv_cache_test() {
         check(pool_checkpoints(200 * mib, 128 * mib, 6, 8) == 0, "a pool of fewer than two checkpoints: 0");
         check(pool_checkpoints(0, 0, 6, 4) == 24, "checkpoints of no bytes: the chains' own limit");
         check(pool_checkpoints(4096 * mib, 128 * mib, 0, 4) == 0, "--prompt-cache 0: none");
+        check(slot_checkpoints(6) == 3 && slot_checkpoints(24) == 24 && slot_checkpoints(0) == 0,
+              "slot_checkpoints stays 3 at <=6 and scales when --prompt-cache is raised above 6");
+        check(pool_most(24, 1) == 48 && pool_most(24, 4) == 144 &&
+                  pool_checkpoints(4096 * mib, 128 * mib, 24, 4) == 31,
+              "raised --prompt-cache scales per-slot turn retention while staying bounded by pool_bytes");
     }
     {
         const std::vector<std::vector<uint64_t>> chains = {{1, 9, 12}, {}, {2, 5}, {3}};
