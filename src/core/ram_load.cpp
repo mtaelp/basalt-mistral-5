@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -413,6 +414,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
+    if (const char* s = std::getenv("BASALT_HOST_VMM_SELF_ONLY"); s != nullptr && s[0] == '1') all_devices = false;
     if constexpr (platform::kPreferHostVmm) {
         if (pin && vmm::host_granularity() > 0) {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);

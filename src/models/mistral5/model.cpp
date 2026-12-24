@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -593,8 +594,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
     s.peer_split = req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
-    // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
-    if (req.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
+    // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources unless self-only host VMM
+    // maps the RAM tier into the primary card alone.
+    const char* self_env = std::getenv("BASALT_HOST_VMM_SELF_ONLY");
+    const bool self_only_vmm = self_env != nullptr && self_env[0] == '1';
+    if (!self_only_vmm && req.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
         req.peer_reserve_mib == model::flag_default::peer_reserve_mib && !req.resident_budget && req.diag_tier_ram < 0) {
         const uint64_t unit = slot * layers;
         const uint64_t bytes = unit * (g.n_expert + 1);   // one swap spare per layer

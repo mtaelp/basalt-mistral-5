@@ -258,6 +258,9 @@ private:
     cudaEvent_t refill_ev_ = nullptr;
     std::vector<cudaEvent_t> marks_;                  ///< open_plain: mark_in's marks, reused in turn
     int64_t marks_made_ = 0;
+    uint8_t* h_stage_ = nullptr;                      ///< portable pinned staging ring for slot_in under self-only host VMM
+    uint64_t stage_off_ = 0;
+    static constexpr uint64_t kStageBytes = 16ull << 20;
     float* h_x_ = nullptr;   float* d_x_ = nullptr;   // n_tok x n_embd
     float* h_out_ = nullptr; float* d_out_ = nullptr; // compact rows
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count

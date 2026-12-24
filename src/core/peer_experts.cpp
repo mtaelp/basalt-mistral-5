@@ -63,6 +63,7 @@ void PeerExperts::close() {
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
         if (go_) cudaFreeHost(go_);
+        if (h_stage_) cudaFreeHost(h_stage_);
         if (refill_ev_) cudaEventDestroy(refill_ev_);
         if (evict_ev_) cudaEventDestroy(evict_ev_);
         if (stream_) cudaStreamDestroy(stream_);
@@ -87,6 +88,8 @@ void PeerExperts::close() {
     fetched_groups_ = fetched_rows_ = 0;
     marks_.clear();
     marks_made_ = 0;
+    h_stage_ = nullptr;
+    stage_off_ = 0;
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
     d_meta_ = h_meta_ = d_scratch_ = nullptr;
     d_scratch_bytes_ = 0;
@@ -307,7 +310,26 @@ void PeerExperts::slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n)
 
 void PeerExperts::slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n) {
     On on(device_);
-    cudaMemcpyAsync(const_cast<uint8_t*>(cache_.device_slot(slot)) + off, in + off, n, cudaMemcpyHostToDevice, refill_);
+    uint8_t* dst = const_cast<uint8_t*>(cache_.device_slot(slot)) + off;
+    if (!h_stage_) {
+        if (cudaHostAlloc((void**) &h_stage_, (size_t) kStageBytes, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            h_stage_ = nullptr;
+        }
+        stage_off_ = 0;
+    }
+    if (h_stage_ && n <= kStageBytes) {
+        if (stage_off_ + n > kStageBytes) {
+            cudaStreamSynchronize(refill_);
+            stage_off_ = 0;
+        }
+        uint8_t* stg = h_stage_ + stage_off_;
+        std::memcpy(stg, in + off, (size_t) n);
+        cudaMemcpyAsync(dst, stg, (size_t) n, cudaMemcpyHostToDevice, refill_);
+        stage_off_ = (stage_off_ + n + 255ull) & ~uint64_t(255u);
+        return;
+    }
+    cudaMemcpyAsync(dst, in + off, (size_t) n, cudaMemcpyHostToDevice, refill_);
 }
 
 int64_t PeerExperts::mark_in() {
@@ -325,7 +347,9 @@ void PeerExperts::copies_after(cudaEvent_t ev) {
 bool PeerExperts::read_wait(std::string& err) {
     On on(device_);
     window_clock::Timer t(window_clock::Part::gpu_wait);
-    return ck(cudaStreamSynchronize(refill_), "reading experts", err);
+    const bool ok = ck(cudaStreamSynchronize(refill_), "reading experts", err);
+    stage_off_ = 0;
+    return ok;
 }
 
 bool PeerExperts::read_until(int64_t m, std::string& err) {

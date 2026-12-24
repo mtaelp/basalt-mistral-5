@@ -128,11 +128,48 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         void*& p;
         ~EarlyGuardRelease() { if (p) { cudaFree(p); p = nullptr; } }
     } early_guard_release{early_vram_guard};
+    int lo_prio = 0, hi_prio = 0;
+    cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
+    if (cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&gap_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&out_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&fetch_stream_, cudaStreamNonBlocking, hi_prio) != cudaSuccess) {
+        err = s_.name + ": cannot create the promotion stream";
+        return false;
+    }
+    claim_cap_ = (int) kMaxPending;
+    const size_t n_events = std::max(kEvents, (size_t) 2 * (size_t) std::max(s_.claims_per_row, 0) * kMaxWindow);
+    for (size_t i = 0; i < n_events; ++i) {
+        cudaEvent_t e, o;
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            err = s_.name + ": cannot create a promotion event";
+            return false;
+        }
+        events_.push_back(e);
+        if (cudaEventCreateWithFlags(&o, cudaEventDisableTiming) != cudaSuccess) {
+            err = s_.name + ": cannot create a promotion event";
+            return false;
+        }
+        out_events_.push_back(o);
+        free_events_.push_back((int) i);
+    }
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
+    }
+    uint64_t copies_vmm_keep = 0;
+    if constexpr (platform::kBoundHostRegistration) {
+        if (core::vmm::host_granularity() > 0 && compact_ram_total >= (1ull << 30)) {
+            size_t gf = 0, gt = 0;
+            if (basalt::core::gpu_mem_info(&gf, &gt) == cudaSuccess) free_b = std::min<uint64_t>(free_b, (uint64_t) gf);
+            // Mapping multi-GiB host VMM spans into a WDDM device context deducts ~5-6% of the pinned host span from
+            // the primary card's reported free VRAM for GPU page tables.
+            const uint64_t pt_est = compact_ram_total / 15;
+            if (free_b > pt_est) copies_vmm_keep = pt_est;
+        }
     }
     one_each_ = one_each;
     auto slots_in = [&](uint64_t room, uint64_t left_free) { return (int) core::policy::slots_beside(room, left_free, one_each, n_expert_); };
@@ -171,7 +208,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const auto floor_credit = [&](uint64_t beside) {
         return core::policy::kv_floor_credit(s_.kv_floor_bytes, s_.kv_floor_one_conv, reserve.caches, beside, reserve.modules);
     };
-    int copies = copies_in(free_b + floor_credit(reserve.copies));
+    const uint64_t copies_free_b = free_b > copies_vmm_keep ? free_b - copies_vmm_keep : 0;
+    int copies = copies_in(copies_free_b + floor_credit(reserve.copies));
     int main_homes = main_homes_in(free_b + floor_credit(reserve.homes));
     start_floor_ = free_floor_ = vram_floor;
     if (s_.expert_cache > 0) {
@@ -450,8 +488,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                           (long long) (reads.planned_ram_bytes >> 20), (long long) (free_raw >> 20),
                           (long long) (planned_before >> 20));
     // the base arena (homes, or copies a long prompt borrows) leaves its reserve free; plan_ext() sizes what fills it
-    // beside a short prompt
-    reserve_ = reserve.beside_homes;
+    // beside a short prompt (a copies-only tier shrinks ext_ and lends base slots on demand, so it only needs copies room)
+    reserve_ = (homes_.main == 0 && reserve.beside_homes > reserve.copies)
+                   ? (reserve.copies > reserve.modules ? reserve.copies - reserve.modules : 0)
+                   : reserve.beside_homes;
     if (s_.kv_floor_bytes > 0) {
         const uint64_t room = homes_.main > 0 ? floor_credit(homes_room(homes_.main)) : floor_credit(reserve.copies);
         if (s_.kv_floor_bytes > room)
@@ -476,7 +516,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             err = s_.name + ": not enough device memory for the expert tier";
         return false;
     }
-    if (!open_base(per_layer_, err)) return false;
+    // On copies-only uniform tiers, allocate and pin the RAM tier's host VMM spans before mapping the main card's
+    // device VMM arena so WDDM's pre-allocation local VRAM check sees the card's full remaining VRAM headroom.
+    const bool defer_open_base = !any_per_expert && homes_.main == 0;
+    if (defer_open_base) {
+        set_base(per_layer_);
+    } else if (!open_base(per_layer_, err)) {
+        return false;
+    }
     if (any_per_expert && !peers_.empty() && homes_.file == 0) {
         // Refine compact peer homes against each layer's exact base_n(l) rank offset now that open_base() has settled it.
         int cur_peer = homes_.peer;
@@ -568,32 +615,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
-    int lo_prio = 0, hi_prio = 0;
-    cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
-    if (cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&gap_ev_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&out_stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&fetch_stream_, cudaStreamNonBlocking, hi_prio) != cudaSuccess) {
-        err = s_.name + ": cannot create the promotion stream";
-        return false;
-    }
-    claim_cap_ = (int) kMaxPending;
-    const size_t n_events = std::max(kEvents, (size_t) 2 * (size_t) std::max(s_.claims_per_row, 0) * kMaxWindow);
-    for (size_t i = 0; i < n_events; ++i) {
-        cudaEvent_t e, o;
-        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-            err = s_.name + ": cannot create a promotion event";
-            return false;
-        }
-        events_.push_back(e);
-        if (cudaEventCreateWithFlags(&o, cudaEventDisableTiming) != cudaSuccess) {
-            err = s_.name + ": cannot create a promotion event";
-            return false;
-        }
-        out_events_.push_back(o);
-        free_events_.push_back((int) i);
-    }
 
     // the CPU side: the file view, the per-layer formats, the pool
     if (homes_.file > 0) {
@@ -666,6 +687,22 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
+    if (defer_open_base) {
+        if (compact_ram_total >= (1ull << 30)) {
+            size_t post_free = 0, post_total = 0;
+            if (basalt::core::gpu_mem_info(&post_free, &post_total) == cudaSuccess) {
+                int fit = copies_in((uint64_t) post_free + floor_credit(reserve.copies));
+                if (cap_per_layer_ >= 0) fit = (int) std::min<int64_t>(fit, cap_per_layer_);
+                if (fit < per_layer_) {
+                    per_layer_ = std::max<int64_t>(fit, s_.top_k);
+                    set_base(per_layer_);
+                    owner_.assign((size_t) base_slots(), -1);
+                    busy_.assign((size_t) base_slots(), 0);
+                }
+            }
+        }
+        if (!open_base(per_layer_, err)) return false;
+    }
     // Host VMM spans physically commit RAM during load_ram(), so the OS already deducts them from subsequent
     // free-RAM readings; leave only uncommitted bytes in planned_ram_bytes so later split tiers do not double-count.
     uint64_t committed_vmm = 0;
