@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 namespace basalt::core::vmm {
@@ -122,7 +123,11 @@ std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, boo
                                          const std::vector<int>* devices) {
     std::vector<CUmemAccessDesc> a = {{host, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
                                       {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
+    // BASALT_HOST_VMM_SELF_ONLY=1 maps host VMM pieces into the allocating card only. Under
+    // WDDM every card the range is mapped into charges it against its shared-memory cap, so a peer card that never
+    // reads the RAM tier through this alias can push the main card past the cap.
     if (!all_devices) return a;
+    if (const char* s = std::getenv("BASALT_HOST_VMM_SELF_ONLY"); s != nullptr && s[0] == '1') return a;
     if (devices != nullptr) {
         for (const int d : *devices)
             if (d >= 0 && d != dev && host_mappable(d) &&
