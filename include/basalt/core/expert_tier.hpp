@@ -415,6 +415,8 @@ public:
     bool tier_failed() const { return tier_failed_; }
     bool reads_open() const { return reads_.is_open(); }
     bool peer_compact() const { return peer_compact_; }
+    /// True when peer-homed experts also keep an immutable pinned RAM mirror (1-hop prefill & 1-way peer swap).
+    bool peer_ram_mirrored() const { return peer_mirror_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
@@ -607,6 +609,8 @@ private:
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);
+    /// Trades a hot second-card expert (layer, e) with the coldest quiet main-card expert when peer_mirror_ holds both in RAM.
+    bool exchange_from_peer(int layer, int e);
 
     const ExpertTierSpec s_;
     core::ExpertCache cache_;
@@ -717,6 +721,13 @@ private:
     int cover_ = 0;                         ///< experts per layer in the RAM tier
     int ram_places_ = 0;                    ///< RAM places per layer the load holds for the lead copies (past the RAM head); 0: none
     bool lead_on_ = false;                  ///< a lead-copies tier: the copy slots fill from RAM, so no extra slots open beside the prompt workspaces
+    bool mirror_peer_ = false;              ///< non-P2P peer lead tier: mirror peer homes up to n_expert_ in RAM as room permits
+    bool peer_mirror_ = false;              ///< true when all peer homes are mirrored in pinned RAM (1-hop prefill & 1-way swaps)
+    bool peer_swap_ = false;                ///< adaptive peer <-> main hot swaps enabled (BASALT_PEER_SWAP)
+    int peer_swap_margin_ = 4;              ///< decaying lookup lead required over coldest main-card victim
+    int peer_swap_cap_ = 2;                 ///< max peer <-> main exchanges queued per decode window
+    int peer_swaps_window_ = 0;             ///< exchanges queued in the current window
+    int64_t peer_swapped_ = 0;              ///< total peer <-> main exchanges queued
     std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1

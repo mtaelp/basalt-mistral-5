@@ -66,7 +66,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
-        int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
+        const int dup_cap = mirror_peer_ ? n_expert_ : (int) base_n(l);
+        int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer(dup_cap, homes_.ram, homes_.peer, ram_places_) : 0;
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;

@@ -78,7 +78,7 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::open_bounce(std::string& err) {
     core::ExpertTier* tier = m_.tier();
-    if (!tier || tier->peers().empty() || tier->peer_homes() <= 0) return true;
+    if (!tier || tier->peers().empty() || tier->peer_homes() <= 0 || tier->peer_ram_mirrored()) return true;
     const auto& peers = tier->peers();
     bounce_.st.assign(peers.size(), nullptr);
     bounce_.out.assign(peers.size() * 2, nullptr);
