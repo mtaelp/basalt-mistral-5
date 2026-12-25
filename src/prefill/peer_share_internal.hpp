@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -94,6 +95,8 @@ struct PeerShare::Impl {
     cudaEvent_t ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {};
     cudaEvent_t ev_staged[kMaxStageBufs] = {}, ev_free[kMaxStageBufs] = {};
     uint8_t* stage[kMaxStageBufs] = {};
+    uint8_t* h_stage[kMaxStageBufs] = {};   // portable pinned host staging for non-portable / self-only VMM RAM blobs
+    bool h_stage_used[kMaxStageBufs] = {};
     const void** w_ptrs[kMaxStageBufs] = {};
     int stage_count = 0;
     void* d_act = nullptr;

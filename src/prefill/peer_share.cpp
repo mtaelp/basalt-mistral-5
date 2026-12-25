@@ -50,6 +50,14 @@ std::vector<std::pair<size_t, size_t>> cut_groups(const std::vector<PeerShare::E
 // Queues the copies of `blobs` into staging buffer `b`, once the last group there is done.
 void PeerShare::Impl::stage_group(const Layer& L, const std::vector<std::pair<const uint8_t*, bool>>& blobs, int b) {
     const core::OnDevice od(peer);
+    uint8_t* h_stg = (b >= 0 && b < kMaxStageBufs) ? h_stage[b] : nullptr;
+    bool any_host = false;
+    if (h_stg && !L.stage) {
+        for (const auto& bl : blobs)
+            if (!bl.second) { any_host = true; break; }
+        if (any_host && h_stage_used[b])
+            note_err(cudaEventSynchronize(ev_staged[b]));
+    }
     note_err(cudaStreamWaitEvent(s_stage, ev_free[b], 0));
     if (L.stage) {
         L.stage(blobs, stage[b], s_stage);
@@ -63,18 +71,33 @@ void PeerShare::Impl::stage_group(const Layer& L, const std::vector<std::pair<co
             if (blobs[i].second) {
                 gg.blob[i] = blobs[i].first;
             } else {
-                uint8_t* dst_b = stage[b] + L.stride * slot++;
-                note_err(cudaMemcpyAsync(dst_b, blobs[i].first, L.blob_bytes, cudaMemcpyHostToDevice, s_stage));
+                const size_t s_idx = slot++;
+                uint8_t* dst_b = stage[b] + L.stride * s_idx;
+                const uint8_t* src_b = blobs[i].first;
+                if (h_stg && L.stride * s_idx + L.blob_bytes <= d.group_bytes) {
+                    uint8_t* hs = h_stg + L.stride * s_idx;
+                    std::memcpy(hs, src_b, L.blob_bytes);
+                    src_b = hs;
+                }
+                note_err(cudaMemcpyAsync(dst_b, src_b, L.blob_bytes, cudaMemcpyHostToDevice, s_stage));
                 gg.blob[i] = dst_b;
             }
         }
         mmq::point_group(gg, L.up_at, L.down_off, w_ptrs[b], s_stage);
         note_err(cudaGetLastError());
     } else {
-        for (size_t i = 0; i < blobs.size(); ++i)
-            note_err(cudaMemcpyAsync(stage[b] + L.stride * i, blobs[i].first, L.blob_bytes,
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            const uint8_t* src_b = blobs[i].first;
+            if (!blobs[i].second && h_stg && L.stride * i + L.blob_bytes <= d.group_bytes) {
+                uint8_t* hs = h_stg + L.stride * i;
+                std::memcpy(hs, src_b, L.blob_bytes);
+                src_b = hs;
+            }
+            note_err(cudaMemcpyAsync(stage[b] + L.stride * i, src_b, L.blob_bytes,
                                      blobs[i].second ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, s_stage));
+        }
     }
+    if (b >= 0 && b < kMaxStageBufs) h_stage_used[b] = any_host;
     note_err(cudaEventRecord(ev_staged[b], s_stage));
     flush_stream(s_stage);
 }
@@ -238,6 +261,18 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
                 m->tok_h[s] = (int32_t*) hv[i++];
                 m->pair_h[s] = (int32_t*) hv[i++];
                 m->bounds_h[s] = (int32_t*) hv[i++];
+            }
+        }
+        if (ok && d.group_bytes > 0) {
+            for (int b = 0; b < d.stage_bufs; ++b) {
+                void* hs = nullptr;
+                if (cudaHostAlloc(&hs, d.group_bytes, cudaHostAllocPortable) == cudaSuccess) {
+                    m->h_stage[b] = (uint8_t*) hs;
+                    m->host.push_back(hs);
+                } else {
+                    (void) cudaGetLastError();
+                    break;
+                }
             }
         }
     }

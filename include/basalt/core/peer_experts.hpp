@@ -279,8 +279,22 @@ private:
     std::vector<cudaEvent_t> marks_;                  ///< open_plain: mark_in's marks, reused in turn
     int64_t marks_made_ = 0;
     uint8_t* h_stage_ = nullptr;                      ///< portable pinned staging ring for slot_in under self-only host VMM
-    uint64_t stage_off_ = 0;
-    static constexpr uint64_t kStageBytes = 16ull << 20;
+    static constexpr int kStageSlots = 16;
+    static constexpr uint64_t kStageSlotBytes = 8ull << 20;
+    cudaEvent_t stage_ev_[kStageSlots] = {};
+    uint64_t stage_idx_ = 0;
+    uint8_t* h_out_stage_ = nullptr;                  ///< portable pinned staging ring for slot_out under self-only host VMM
+    cudaEvent_t out_stage_ev_[kStageSlots] = {};
+    uint64_t out_stage_idx_ = 0;
+    struct PendingOut {
+        uint8_t* dst;
+        const uint8_t* stg;
+        size_t bytes;
+        cudaEvent_t ev;
+        int64_t after_marks;
+    };
+    std::vector<PendingOut> pending_outs_;
+    void drain_pending_outs(int64_t up_to_mark);
     float* h_x_ = nullptr;   float* d_x_ = nullptr;   // n_tok x n_embd
     float* h_out_ = nullptr; float* d_out_ = nullptr; // compact rows
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
@@ -341,6 +355,7 @@ private:
     int scratch_used_ = 0;
     cudaStream_t fetch_ = nullptr;                    ///< the scratch slots' copies
     cudaEvent_t fetch_ev_ = nullptr;                  ///< behind the last of them
+    uint8_t* h_fstage_ = nullptr;                     ///< portable pinned staging for fetch() under self-only host VMM
     void* h_fplan_ = nullptr;                         ///< the fetched entries' plan: staging (mapped), as this card
     void* fplan_map_ = nullptr;                       ///< addresses it, and on the card
     void* d_fplan_ = nullptr;

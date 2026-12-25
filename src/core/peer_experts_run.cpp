@@ -323,12 +323,13 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
                       std::string& err) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
-    scratch_used_ = 0;
-    scratch_off_ = 0;
-    fetched_groups_ = fetched_rows_ = 0;
     const int64_t cap = n_tok * k;
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
     On on(device_);
+    if (scratch_used_ > 0 && fetch_ev_ != nullptr) (void) cudaEventSynchronize(fetch_ev_);
+    scratch_used_ = 0;
+    scratch_off_ = 0;
+    fetched_groups_ = fetched_rows_ = 0;
     const cudaStream_t s = stream_;
     if (x != x_host_) {
         if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
@@ -392,6 +393,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     if (p2p_rows_ != nullptr && p2p_join_ != nullptr) {
         basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
     }
+    (void) cudaStreamQuery(s);   // submit WDDM command batch immediately so peer runs concurrently once raised
     armed_ = queued_ = true;
     armed_tok_ = n_tok;
     armed_k_ = k;
@@ -447,6 +449,7 @@ bool PeerExperts::open_scratch(int n, uint64_t bytes, std::string& err) {
     const bool ok = ck(cudaMalloc((void**) &scratch_base_, stride * (uint64_t) n), "scratch slots", err) &&
                     ck(cudaStreamCreateWithFlags(&fetch_, cudaStreamNonBlocking), "fetch stream", err) &&
                     ck(cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming), "fetch event", err) &&
+                    ck(cudaHostAlloc((void**) &h_fstage_, stride * (uint64_t) n, cudaHostAllocPortable), "fetched blob staging", err) &&
                     ck(cudaHostAlloc(&h_fplan_, kMetaBytes, cudaHostAllocPortable | cudaHostAllocMapped), "fetched plan staging", err) &&
                     ck(cudaHostGetDevicePointer(&fplan_map_, h_fplan_, 0), "mapped fetched plan", err) &&
                     ck(cudaMalloc(&d_fplan_, kMetaBytes), "fetched plan", err);
@@ -472,12 +475,22 @@ const uint8_t* PeerExperts::fetch(int64_t expert, const uint8_t* src, uint64_t b
     if (!scratch_fits(bytes)) return nullptr;
     const uint64_t aligned = (bytes + 255ull) & ~uint64_t(255u);
     uint8_t* dst = scratch_base_ + scratch_off_;
+    const uint8_t* copy_src = src;
+    if (h_fstage_ != nullptr) {
+        // Stage through portable pinned host memory: under Windows WDDM / self-only host VMM, `src` is not
+        // portable-pinned on the peer device, and a pageable fallback inside cudaMemcpyAsync would synchronize
+        // the entire peer device while `stream_` is spinning inside wait_word(go_map_), deadlocking decode (#2140).
+        uint8_t* stg = h_fstage_ + scratch_off_;
+        std::memcpy(stg, src, (size_t) bytes);
+        copy_src = stg;
+    }
     On on(device_);
-    cudaError_t status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
+    cudaError_t status = cudaMemcpyAsync(dst, copy_src, bytes, cudaMemcpyHostToDevice, fetch_);
     if (status == cudaSuccess) {
         status = cudaEventRecord(fetch_ev_, fetch_);
+        if (status == cudaSuccess) (void) cudaStreamQuery(fetch_);
         // Without a completion event the host source could be reused while the copy still reads it.
-        if (status != cudaSuccess) (void) cudaStreamSynchronize(fetch_);
+        else (void) cudaStreamSynchronize(fetch_);
     }
     if (status != cudaSuccess) {
         (void) cudaGetLastError();
@@ -609,6 +622,7 @@ bool PeerExperts::run_fetched(std::string& err) {
             basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
         }
     }
+    (void) cudaStreamQuery(s);
     launched_rows_ += fetched_rows_;
     queued_ = true;
     fetched_groups_ = fetched_rows_ = 0;

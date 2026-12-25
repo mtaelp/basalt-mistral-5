@@ -66,6 +66,11 @@ void PeerExperts::close() {
         if (h_ad_) cudaFreeHost(h_ad_);
         if (go_) cudaFreeHost(go_);
         if (h_stage_) cudaFreeHost(h_stage_);
+        if (h_out_stage_) cudaFreeHost(h_out_stage_);
+        for (int i = 0; i < kStageSlots; ++i) {
+            if (stage_ev_[i]) { cudaEventDestroy(stage_ev_[i]); stage_ev_[i] = nullptr; }
+            if (out_stage_ev_[i]) { cudaEventDestroy(out_stage_ev_[i]); out_stage_ev_[i] = nullptr; }
+        }
         if (refill_ev_) cudaEventDestroy(refill_ev_);
         if (evict_ev_) cudaEventDestroy(evict_ev_);
         if (stream_) cudaStreamDestroy(stream_);
@@ -74,6 +79,7 @@ void PeerExperts::close() {
         if (fetch_) cudaStreamSynchronize(fetch_);
         if (scratch_base_) cudaFree(scratch_base_);
         if (d_fplan_) cudaFree(d_fplan_);
+        if (h_fstage_) cudaFreeHost(h_fstage_);
         if (h_fplan_) cudaFreeHost(h_fplan_);
         if (fetch_ev_) cudaEventDestroy(fetch_ev_);
         if (fetch_) cudaStreamDestroy(fetch_);
@@ -86,12 +92,16 @@ void PeerExperts::close() {
     scratch_used_ = 0;
     fetch_ = nullptr;
     fetch_ev_ = nullptr;
+    h_fstage_ = nullptr;
     h_fplan_ = fplan_map_ = d_fplan_ = nullptr;
     fetched_groups_ = fetched_rows_ = 0;
     marks_.clear();
     marks_made_ = 0;
     h_stage_ = nullptr;
-    stage_off_ = 0;
+    stage_idx_ = 0;
+    h_out_stage_ = nullptr;
+    out_stage_idx_ = 0;
+    pending_outs_.clear();
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
     d_meta_ = h_meta_ = d_scratch_ = nullptr;
     h_ad_ = m_ad_ = nullptr;
@@ -332,30 +342,102 @@ void PeerExperts::exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, u
     slot_in(slot, in, 0, bytes);
 }
 
+void PeerExperts::drain_pending_outs(int64_t up_to_mark) {
+    size_t done = 0;
+    while (done < pending_outs_.size() && pending_outs_[done].after_marks <= up_to_mark) {
+        const PendingOut& po = pending_outs_[done];
+        (void) cudaEventSynchronize(po.ev);
+        std::memcpy(po.dst, po.stg, po.bytes);
+        ++done;
+    }
+    if (done > 0) pending_outs_.erase(pending_outs_.begin(), pending_outs_.begin() + (ptrdiff_t) done);
+}
+
 void PeerExperts::slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n) {
     On on(device_);
-    cudaMemcpyAsync(out + off, cache_.device_slot(slot) + off, n, cudaMemcpyDeviceToHost, refill_);
+    const uint8_t* src = cache_.device_slot(slot) + off;
+    if (!h_out_stage_) {
+        if (cudaHostAlloc((void**) &h_out_stage_, (size_t) (kStageSlots * kStageSlotBytes), cudaHostAllocPortable) == cudaSuccess) {
+            for (int i = 0; i < kStageSlots; ++i) {
+                if (cudaEventCreateWithFlags(&out_stage_ev_[i], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    for (int j = 0; j < i; ++j) { cudaEventDestroy(out_stage_ev_[j]); out_stage_ev_[j] = nullptr; }
+                    cudaFreeHost(h_out_stage_);
+                    h_out_stage_ = nullptr;
+                    break;
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+            h_out_stage_ = nullptr;
+        }
+        out_stage_idx_ = 0;
+    }
+    if (h_out_stage_) {
+        // Retire any completed D2H slices opportunistically before taking new ring slots.
+        size_t ready = 0;
+        while (ready < pending_outs_.size() && cudaEventQuery(pending_outs_[ready].ev) == cudaSuccess) {
+            std::memcpy(pending_outs_[ready].dst, pending_outs_[ready].stg, pending_outs_[ready].bytes);
+            ++ready;
+        }
+        if (ready > 0) pending_outs_.erase(pending_outs_.begin(), pending_outs_.begin() + (ptrdiff_t) ready);
+        uint64_t pos = 0;
+        while (pos < n) {
+            const uint64_t take = std::min<uint64_t>(kStageSlotBytes, n - pos);
+            if (pending_outs_.size() >= (size_t) kStageSlots) {
+                const PendingOut po = pending_outs_.front();
+                pending_outs_.erase(pending_outs_.begin());
+                (void) cudaEventSynchronize(po.ev);
+                std::memcpy(po.dst, po.stg, po.bytes);
+            }
+            const int b = (int) (out_stage_idx_ % (uint64_t) kStageSlots);
+            uint8_t* stg = h_out_stage_ + (uint64_t) b * kStageSlotBytes;
+            cudaMemcpyAsync(stg, src + pos, (size_t) take, cudaMemcpyDeviceToHost, refill_);
+            cudaEventRecord(out_stage_ev_[b], refill_);
+            pending_outs_.push_back({out + off + pos, stg, (size_t) take, out_stage_ev_[b], marks_made_});
+            ++out_stage_idx_;
+            pos += take;
+        }
+        (void) cudaStreamQuery(refill_);
+        return;
+    }
+    cudaMemcpyAsync(out + off, src, n, cudaMemcpyDeviceToHost, refill_);
 }
 
 void PeerExperts::slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n) {
     On on(device_);
     uint8_t* dst = const_cast<uint8_t*>(cache_.device_slot(slot)) + off;
     if (!h_stage_) {
-        if (cudaHostAlloc((void**) &h_stage_, (size_t) kStageBytes, cudaHostAllocPortable) != cudaSuccess) {
-            cudaGetLastError();
+        if (cudaHostAlloc((void**) &h_stage_, (size_t) (kStageSlots * kStageSlotBytes), cudaHostAllocPortable) == cudaSuccess) {
+            for (int i = 0; i < kStageSlots; ++i) {
+                if (cudaEventCreateWithFlags(&stage_ev_[i], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    for (int j = 0; j < i; ++j) { cudaEventDestroy(stage_ev_[j]); stage_ev_[j] = nullptr; }
+                    cudaFreeHost(h_stage_);
+                    h_stage_ = nullptr;
+                    break;
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
             h_stage_ = nullptr;
         }
-        stage_off_ = 0;
+        stage_idx_ = 0;
     }
-    if (h_stage_ && n <= kStageBytes) {
-        if (stage_off_ + n > kStageBytes) {
-            cudaStreamSynchronize(refill_);
-            stage_off_ = 0;
+    if (h_stage_) {
+        uint64_t pos = 0;
+        while (pos < n) {
+            const uint64_t take = std::min<uint64_t>(kStageSlotBytes, n - pos);
+            const int b = (int) (stage_idx_ % (uint64_t) kStageSlots);
+            if (stage_idx_ >= (uint64_t) kStageSlots) cudaEventSynchronize(stage_ev_[b]);
+            uint8_t* stg = h_stage_ + (uint64_t) b * kStageSlotBytes;
+            std::memcpy(stg, in + off + pos, (size_t) take);
+            cudaMemcpyAsync(dst + pos, stg, (size_t) take, cudaMemcpyHostToDevice, refill_);
+            cudaEventRecord(stage_ev_[b], refill_);
+            ++stage_idx_;
+            pos += take;
         }
-        uint8_t* stg = h_stage_ + stage_off_;
-        std::memcpy(stg, in + off, (size_t) n);
-        cudaMemcpyAsync(dst, stg, (size_t) n, cudaMemcpyHostToDevice, refill_);
-        stage_off_ = (stage_off_ + n + 255ull) & ~uint64_t(255u);
+        (void) cudaStreamQuery(refill_);
         return;
     }
     cudaMemcpyAsync(dst, in + off, (size_t) n, cudaMemcpyHostToDevice, refill_);
@@ -377,7 +459,7 @@ bool PeerExperts::read_wait(std::string& err) {
     On on(device_);
     window_clock::Timer t(window_clock::Part::gpu_wait);
     const bool ok = ck(cudaStreamSynchronize(refill_), "reading experts", err);
-    stage_off_ = 0;
+    drain_pending_outs(std::numeric_limits<int64_t>::max());
     return ok;
 }
 
@@ -385,7 +467,9 @@ bool PeerExperts::read_until(int64_t m, std::string& err) {
     if (m < 0 || m + (int64_t) marks_.size() <= marks_made_) return read_wait(err);   // no mark, or its event was taken again
     On on(device_);
     window_clock::Timer t(window_clock::Part::gpu_wait);
-    return ck(cudaEventSynchronize(marks_[(size_t) (m % (int64_t) marks_.size())]), "reading experts", err);
+    const bool ok = ck(cudaEventSynchronize(marks_[(size_t) (m % (int64_t) marks_.size())]), "reading experts", err);
+    drain_pending_outs(m);
+    return ok;
 }
 
 bool PeerExperts::prepare_for_copy_pump(std::string& err) {

@@ -847,10 +847,6 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     const float* const* rows =
         exl3 ? (const float* const*) rowptr_d_ : (const float* const*) ((uint8_t*) ex_plan_ + offsetof(Put, rows));
     weighted_sum_window(rows, rw_ + (size_t) g0 * K, G, K, L, lat_out_ + (size_t) g0 * L, st);
-    if (!pd.reading) {
-        tier_->mark_gap(st);   // the promotions' copies start behind the sum, using the next layer's attention/head gap
-        tier_->pump(-1, 2 + G);
-    }
     // the rows land and the word is written on the joiner thread, while this thread queues the next layer's work: the
     // card goes on as soon as the CPU's and the second card's rows are in, not once the next launches are out
     if (use_joiner_ && pd.word && !pd.reading) {
@@ -862,6 +858,10 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         }
         pd.joiner = true;
         jcv_.notify_one();
+    }
+    if (!pd.reading) {
+        tier_->mark_gap(st);   // the promotions' copies start behind the sum, using the next layer's attention/head gap
+        tier_->pump(-1, 2 + G);
     }
     return true;
 }
