@@ -267,9 +267,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         return std::min(host_usable, core::policy::unified_ram_available_bytes(pool_room(), homes_commit(p, homes),
                                                                               p.unified_gpu_reserve));
     };
+    const int peer_only = (!s_.keep_homes && !p.unified) ? std::min(n_expert_, p.peer_slots) : 0;
+    const uint64_t cold_peer_total = (p.any_per_expert && peer_only > 0) ? cold_ram_bytes(peer_only) : 0;
     auto places_in = [&](uint64_t bytes, int dev_homes, uint64_t cold_ram_total) {
         const uint64_t room = core::ram_tier_room(bytes, plan_extra + tier_extra, true);
         if (p.any_per_expert && room >= p.compact_ram_total) return (uint64_t) n_expert_;
+        if (p.any_per_expert && peer_only > 0 && room >= cold_peer_total) return (uint64_t) (n_expert_ - peer_only);
         if (p.any_per_expert && dev_homes > 0 && room >= cold_ram_total) return (uint64_t) (n_expert_ - dev_homes);
         if (!ram_class_caps_.empty()) return (uint64_t) tiered_ram_places(room, dev_homes);
         const uint64_t places = room / p.one_each_ram;
@@ -285,6 +288,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             uint64_t b_slots = !ram_class_caps_.empty() ? (uint64_t) tiered_ram_places(s_.resident_budget, dev_homes)
                                                         : s_.resident_budget / p.one_each_ram;
             if (p.any_per_expert && s_.resident_budget >= p.compact_ram_total) b_slots = (uint64_t) n_expert_;
+            else if (p.any_per_expert && peer_only > 0 && s_.resident_budget >= cold_peer_total)
+                b_slots = std::max(b_slots, (uint64_t) (n_expert_ - peer_only));
             else if (p.any_per_expert && dev_homes > 0 && s_.resident_budget >= cold_ram_total)
                 b_slots = std::max(b_slots, (uint64_t) (n_expert_ - dev_homes));
             slots = std::min(slots, (int) std::min<uint64_t>(b_slots, (uint64_t) n_expert_));
@@ -301,9 +306,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                                                     true, host_bytes_ + plan_extra);
     const uint64_t slice_room = core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers);
     const int eff_main = std::min(p.main_homes, std::max(0, n_expert_ - std::min(p.peer_slots, n_expert_)));
+    const uint64_t cap_ram_need = (peer_only > 0 && cold_peer_total > 0) ? cold_peer_total : p.compact_ram_total;
     const uint64_t cap_places =
         p.any_per_expert
-            ? core::policy::v8_cap_places(n_expert_, p.main_homes, p.peer_slots, slice_room, p.compact_ram_total,
+            ? core::policy::v8_cap_places(n_expert_, p.main_homes, p.peer_slots, slice_room, cap_ram_need,
                                           p.one_each_ram, main_homes_bytes(p, eff_main))
             : slice_room / p.one_each_ram;
     // Keep GPU homes on unified memory unless a diagnostic requests a specific RAM tier.

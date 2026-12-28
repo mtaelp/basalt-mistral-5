@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from json.encoder import encode_basestring as _encode_str
 
 from serve import frontend
@@ -101,6 +102,7 @@ class DeepseekParser:
         self.pname, self.pstring = "", True
         self._pvalue_parts: list[str] = []
         self.block_called = False
+        self.step, self.ncalls = uuid.uuid4().hex[:16], 0
 
     @property
     def pvalue(self) -> str:
@@ -309,7 +311,8 @@ class DeepseekParser:
                     return False
             m = INVOKE_HEAD.match(s)
             if m:
-                self.call = ToolCall(name=m.group(1), arguments={})
+                self.ncalls += 1
+                self.call = ToolCall(name=m.group(1), arguments={}, id=f"call_{self.step}_{self.ncalls}")
                 self.args, self.first, self.sub, self.block_called = {}, True, "invoke", True
                 self.buf = s[m.end():]
                 if self.stream_tools:

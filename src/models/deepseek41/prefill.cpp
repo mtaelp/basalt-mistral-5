@@ -683,12 +683,38 @@ private:
             float* const emb = host_->embed.data();
             for (int t0 = 0; t0 < T; t0 += rows) {
                 const int nt = std::min(rows, T - t0);
-                for (int i = 0; i < nt; ++i) {
-                    const int t = t0 + i;
-                    float* row = emb + (size_t) i * n;
-                    if (embd) std::copy(embd + (size_t) t * n, embd + (size_t) (t + 1) * n, row);
-                    else if (!m_.embedding_row(tokens[t], row, err)) return fail(err);
+                // BASALT_DS41_EMBED_THREADS=N: parallel host embedding dequantization (defaults to 8 on multi-core hosts; 1 forces serial).
+                static const int embed_threads = [] {
+                    const char* v = std::getenv("BASALT_DS41_EMBED_THREADS");
+                    if (v && *v) {
+                        const int k = std::atoi(v);
+                        return k >= 1 && k <= 16 ? k : 1;
+                    }
+                    const unsigned hc = std::thread::hardware_concurrency();
+                    return hc >= 8 ? 8 : (hc >= 2 ? (int) hc : 1);
+                }();
+                const int nth = embd ? 1 : std::min(embed_threads, std::max(1, nt / 32));
+                std::vector<std::string> errs((size_t) nth);
+                std::vector<char> bad((size_t) nth, 0);
+                auto fill = [&](int w) {
+                    for (int i = (int) ((int64_t) nt * w / nth), e = (int) ((int64_t) nt * (w + 1) / nth); i < e; ++i) {
+                        const int t = t0 + i;
+                        float* row = emb + (size_t) i * n;
+                        if (embd) std::copy(embd + (size_t) t * n, embd + (size_t) (t + 1) * n, row);
+                        else if (!m_.embedding_row(tokens[t], row, errs[(size_t) w])) {
+                            bad[(size_t) w] = 1;
+                            return;
+                        }
+                    }
+                };
+                {
+                    std::vector<std::thread> th;
+                    for (int w = 1; w < nth; ++w) th.emplace_back(fill, w);
+                    fill(0);
+                    for (std::thread& x : th) x.join();
                 }
+                for (int w = 0; w < nth; ++w)
+                    if (bad[(size_t) w]) return fail(errs[(size_t) w]);
                 DS_CUDA(cudaMemcpyAsync(cd_[0].cur, emb, (size_t) nt * n * sizeof(float), cudaMemcpyHostToDevice, st_[0]));
                 broadcast_streams(cd_[0].cur, cd_[0].x + (size_t) t0 * kHcMult * n, nt, (int) n, st_[0]);
                 DS_CUDA(cudaStreamSynchronize(st_[0]));

@@ -380,6 +380,7 @@ struct HostVmmScope {
 };
 
 HostVmmScope resolve_host_vmm_scope(bool all_devices, const std::vector<int>* host_devices) {
+    if (const char* s = std::getenv("BASALT_HOST_VMM_SELF_ONLY"); s != nullptr && s[0] == '1') all_devices = false;
     HostVmmScope s;
     const bool multi_gpu = (cudaGetDeviceCount(&s.dev_count) == cudaSuccess && s.dev_count > 1);
     if (!multi_gpu) (void) cudaGetLastError();

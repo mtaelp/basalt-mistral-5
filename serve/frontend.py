@@ -696,11 +696,56 @@ def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     return {**call, "function": {"name": name, "arguments": args}}
 
 
+# A tool call id names the response that issued it (DeepseekParser): "call_<16 hex>_<n>".
+_STEP_ID = re.compile(r"call_([0-9a-f]{16})_\d+\Z")
+
+
+def _split_tool_steps(messages: list[dict]) -> list[dict]:
+    """Split merged multi-step assistant tool_calls back into their original step-by-step turns so KV prefix
+    cache hits stay intact when OpenAI-compatible agent clients collapse tool turns."""
+    out, i = [], 0
+    while i < len(messages):
+        m = messages[i]
+        i += 1
+        calls = m.get("tool_calls") if m.get("role") == "assistant" else None
+        if not isinstance(calls, list) or not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in calls):
+            out.append(m)
+            continue
+        steps = []
+        for c in calls:
+            found = _STEP_ID.match(c["id"]) if isinstance(c.get("id"), str) else None
+            mark = found.group(1) if found else None
+            if steps and steps[-1][0] == mark:
+                steps[-1][1].append(c)
+            else:
+                steps.append([mark, [c]])
+        j = i
+        while j < len(messages) and messages[j].get("role") == "tool":
+            j += 1
+        owner = {c.get("id"): n for n, (_, cs) in enumerate(steps) for c in cs}
+        if len(steps) < 2 or len({mark for mark, _ in steps}) != len(steps) or len(owner) != len(calls) or \
+                any(not isinstance(r.get("tool_call_id"), str) or r["tool_call_id"] not in owner for r in messages[i:j]):
+            out.append(m)
+            continue
+        went_on = j < len(messages)
+        for n, (_, cs) in enumerate(steps):
+            step = {"role": "assistant", "content": m.get("content") if n == 0 and not went_on else None,
+                    "tool_calls": cs}
+            if n == len(steps) - 1 and m.get("reasoning_content"):
+                step["reasoning_content"] = m["reasoning_content"]
+            out.append(step)
+            out.extend(r for r in messages[i:j] if owner[r.get("tool_call_id")] == n)
+        if went_on and m.get("content"):
+            out.append({"role": "assistant", "content": m["content"]})
+        i = j
+    return out
+
+
 def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs). `late_system`: the template takes
     a system turn after the first message (place_late_system)."""
     messages = []
-    for m in _object_list(req.get("messages"), "messages"):
+    for m in _split_tool_steps(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
         if not isinstance(role, str) or not role:
             raise ValueError("each message must have a string role")
