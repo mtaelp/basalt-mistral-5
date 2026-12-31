@@ -29,7 +29,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs, fp.blk_gate);
     // the TMA down product leaves BF16 slot rows in Dm's region
     const bool tma = fp4::tma_fits((int) N, (int) FF);
-    const auto& f = lay.fmt[(size_t) l];
+    const int64_t wl = lay.canon_layer(l);
+    const auto& f = lay.fmt[(size_t) wl];
     const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
     size_t k = seq_start[(size_t) l];
     const size_t kend = seq_start[(size_t) l + 1];
@@ -47,7 +48,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
                 b.blob[e - e0] = m.stage_dev[k % (size_t) m.ring];
                 ++k;
             } else {
-                const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) l * (size_t) E + (size_t) e] : -1;
+                const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) wl * (size_t) E + (size_t) e] : -1;
                 if (rs < 0) {
                     if (m.tp_sync != nullptr && m.cache != nullptr) {
                         b.blob[e - e0] = m.cache->device_slot(0);   // masked out (cnt[e] == 0, never read)

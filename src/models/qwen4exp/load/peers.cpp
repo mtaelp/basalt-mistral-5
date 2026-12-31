@@ -92,7 +92,8 @@ bool TierPeers::peer_place(const basalt::model::PeerPlacement& p, std::string& e
                               (long long) t.resident(), t.gib());
     }
     basalt::log::info("basalt generate", "with the main card's %lld experts that is %lld of %lld on the GPUs",
-                      (long long) in_.main->slots(), (long long) held, (long long) (in_.n_layers * in_.n_expert));
+                      (long long) in_.main->slots(), (long long) held,
+                      (long long) (basalt::kernels::cpu::expert_layout().unique_layers() * in_.n_expert));
     return true;
 }
 

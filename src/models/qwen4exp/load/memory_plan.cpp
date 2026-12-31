@@ -413,11 +413,12 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
             core::read_expert_profile(core::FileRange(o.expert_profile_save), g.n_layers, g.n_expert, pairs, slots, save_err);
         if (!learned && !core::read_expert_profile(core::FileRange(profile), g.n_layers, g.n_expert, pairs, slots, err))
             return refuse(err);
+        const auto& layout = kernels::cpu::expert_layout();
+        kernels::cpu::fold_aliased_profile(layout, pairs);
         if (!split && ask.cards.size() == 2 && o.gpus.given.size() == 2) {
             size_t at = 0, fill = 0;
             engine_local::peer_hot_share_order(pairs, o.gpus.given[1], at, fill);
         }
-        const auto& layout = kernels::cpu::expert_layout();
         k.profile_blobs.reserve(pairs.size());
         for (const auto& pair : pairs) k.profile_blobs.push_back((int64_t) layout.blob_size(pair.first, pair.second));
         k.profile_pairs = std::move(pairs);
@@ -581,9 +582,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     const auto& lay = kernels::cpu::expert_layout();
     const uint64_t slot = (lay.max_blob + 255) / 256 * 256;   // a profiled cache's stride (cache_size)
-    uint64_t experts_bytes = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) experts_bytes += lay.layer_total_bytes(l);
-    const int64_t n_experts = g.n_layers * g.n_expert;
+    const uint64_t experts_bytes = lay.unique_total_bytes();
+    const int64_t n_experts = lay.unique_layers() * g.n_expert;
     const int64_t ranked = k.profile_blobs.empty() ? n_experts : (int64_t) k.profile_blobs.size();
     const int64_t cap = o.expert_cache > 0 ? std::min<int64_t>(o.expert_cache, ranked) : n_experts;
     const int64_t want = ask.context > 0 ? ask.context : o.max_context;
@@ -618,9 +618,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     std::vector<int64_t> profile_blobs = k.profile_blobs;
     if (profile_blobs.empty()) {
         profile_blobs.reserve((size_t) n_experts);
-        for (int64_t l = 0; l < g.n_layers; ++l)
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (lay.is_alias(l)) continue;
             for (int64_t e = 0; e < g.n_expert; ++e)
                 profile_blobs.push_back((int64_t) lay.blob_size((int32_t) l, (int32_t) e));
+        }
     }
     const auto peer_prompt = o.serve && peer && r.prefill_chunk > 0
         ? prefill::Prefill::peer_memory(g, r.prefill_chunk)

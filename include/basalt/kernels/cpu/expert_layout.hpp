@@ -21,11 +21,31 @@ struct ExpertLayout {
     std::vector<uint64_t> offset, bytes;  ///< per layer: where its blobs start, the slot's bytes (the widest blob)
     int version = 0;                      ///< the layout header's version (0 = none given)
     uint64_t max_blob = 0;
-    uint64_t total = 0;                   ///< the experts section's size
+    uint64_t total = 0;                   ///< the experts section's size (unique physical bytes)
+    bool has_aliases = false;             ///< true when looped layers share another layer's physical expert bytes
+    std::vector<int32_t> canon;           ///< per layer: canonical layer l0 <= l holding its physical weights
     /// v8: per-expert types and sizes, [layer][expert].  A uniform layer's vectors are empty, so every existing
     /// model keeps the slot-stride path with no extra storage.  `expert_off` is relative to the layer's `offset`.
     std::vector<std::vector<uint64_t>> expert_off, expert_bytes;
     std::vector<std::vector<int>> expert_gu_type, expert_d_type, expert_up_type;
+
+    int64_t canon_layer(int64_t layer) const {
+        const size_t i = (size_t) layer;
+        return i < canon.size() ? (int64_t) canon[i] : layer;
+    }
+    bool is_alias(int64_t layer) const { return canon_layer(layer) != layer; }
+    int64_t unique_layers() const {
+        int64_t n = 0;
+        for (int64_t l = 0; l < n_layers; ++l)
+            if (!is_alias(l)) ++n;
+        return n;
+    }
+    uint64_t unique_total_bytes() const {
+        uint64_t n = 0;
+        for (int64_t l = 0; l < n_layers; ++l)
+            if (!is_alias(l)) n += layer_total_bytes(l);
+        return n;
+    }
 
     uint64_t blob_bytes(int64_t layer) const { return bytes[(size_t) layer]; }
     uint64_t layer_offset(int64_t layer) const {
@@ -130,6 +150,10 @@ public:
 private:
     ExpertLayout before_;
 };
+/// Fold a full [n_layers x n_expert] ranked profile down to canonical (!is_alias) layers when `lay.has_aliases`,
+/// summing Zipfian routing weights across aliased passes so looped layers reflect their multi-pass hit value.
+void fold_aliased_profile(const ExpertLayout& lay, std::vector<std::pair<int32_t, int32_t>>& profile);
+
 /// The newest layout version this engine reads.
 inline constexpr int kExpertLayoutVersion = 8;   // v6: NVFP4 scale tail; v7: up_type column; v8: per-expert types/sizes
 

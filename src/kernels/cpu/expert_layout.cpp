@@ -4,6 +4,7 @@
 #include "basalt/kernels/cpu/neon.hpp"
 #include "basalt/platform/cpu.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,6 +51,8 @@ void expert_layout_none(int64_t n_layers) {
     L.fmt.resize((size_t) n_layers);
     L.offset.assign((size_t) n_layers, 0);
     L.bytes.assign((size_t) n_layers, 0);
+    L.canon.resize((size_t) std::max<int64_t>(0, n_layers));
+    for (int64_t l = 0; l < n_layers; ++l) L.canon[(size_t) l] = (int32_t) l;
     g_layout = std::move(L);
 }
 
@@ -402,21 +405,92 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         L.expert_up_type[(size_t) l] = std::move(up);
     }
     uint64_t at = 0;
+    L.canon.resize((size_t) n_layers);
+    L.has_aliases = false;
     for (int64_t l = 0; l < n_layers; ++l) {
-        if (L.offset[(size_t) l] != at) {
+        L.canon[(size_t) l] = (int32_t) l;
+        const uint64_t layer_bytes = L.layer_total_bytes(l);
+        if (L.offset[(size_t) l] == at) {
+            if (layer_bytes > UINT64_MAX - at) {
+                err = "expert layout: total size overflow";
+                return false;
+            }
+            at += layer_bytes;
+            continue;
+        }
+        // Looped/aliased layer: shares an earlier canonical layer's exact byte offset and format.
+        int64_t match = -1;
+        for (int64_t l0 = 0; l0 < l; ++l0) {
+            if (L.canon[(size_t) l0] != (int32_t) l0) continue;
+            if (L.offset[(size_t) l] != L.offset[(size_t) l0]) continue;
+            if (L.bytes[(size_t) l] != L.bytes[(size_t) l0] || layer_bytes != L.layer_total_bytes(l0)) continue;
+            const auto& fa = L.fmt[(size_t) l];
+            const auto& fb = L.fmt[(size_t) l0];
+            if (fa.gu_type != fb.gu_type || fa.up_type != fb.up_type || fa.d_type != fb.d_type ||
+                fa.n_embd != fb.n_embd || fa.n_ff != fb.n_ff || fa.bytes != fb.bytes)
+                continue;
+            if (L.has_per_expert(l) != L.has_per_expert(l0)) continue;
+            if (L.has_per_expert(l) &&
+                (L.expert_bytes[(size_t) l] != L.expert_bytes[(size_t) l0] ||
+                 L.expert_gu_type[(size_t) l] != L.expert_gu_type[(size_t) l0] ||
+                 L.expert_d_type[(size_t) l] != L.expert_d_type[(size_t) l0] ||
+                 L.expert_up_type[(size_t) l] != L.expert_up_type[(size_t) l0]))
+                continue;
+            match = l0;
+            break;
+        }
+        if (match < 0) {
             err = "expert layout: layer " + std::to_string(l) + " is missing or not contiguous";
             return false;
         }
-        const uint64_t layer_bytes = L.layer_total_bytes(l);
-        if (layer_bytes > UINT64_MAX - at) {
-            err = "expert layout: total size overflow";
-            return false;
-        }
-        at += layer_bytes;
+        L.canon[(size_t) l] = (int32_t) match;
+        L.has_aliases = true;
     }
     L.total = at;
     g_layout = L;
     return true;
+}
+
+void fold_aliased_profile(const ExpertLayout& lay, std::vector<std::pair<int32_t, int32_t>>& profile) {
+    if (!lay.has_aliases || profile.empty() || lay.n_layers <= 0 || lay.n_expert <= 0) return;
+    const int64_t nl = lay.n_layers, ne = lay.n_expert;
+    const size_t total = (size_t) nl * (size_t) ne;
+    std::vector<double> heat(total, 0.0);
+    std::vector<size_t> best_rank(total, SIZE_MAX);
+    std::vector<uint8_t> seen(total, 0);
+    for (size_t r = 0; r < profile.size(); ++r) {
+        const int64_t l = profile[r].first, e = profile[r].second;
+        if (l < 0 || l >= nl || e < 0 || e >= ne) continue;
+        const int64_t cl = lay.canon_layer(l);
+        const size_t idx = (size_t) cl * (size_t) ne + (size_t) e;
+        // Zipfian rank weight so an expert executed 3x across looped passes reflects its 3x VRAM hit value.
+        heat[idx] += 1.0 / ((double) r + (double) ne);
+        if (r < best_rank[idx]) best_rank[idx] = r;
+        seen[idx] = 1;
+    }
+    struct Entry {
+        double score;
+        size_t first_rank;
+        int32_t l, e;
+    };
+    std::vector<Entry> folded;
+    folded.reserve((size_t) lay.unique_layers() * (size_t) ne);
+    for (int64_t l = 0; l < nl; ++l) {
+        if (lay.is_alias(l)) continue;
+        for (int64_t e = 0; e < ne; ++e) {
+            const size_t idx = (size_t) l * (size_t) ne + (size_t) e;
+            if (!seen[idx]) continue;
+            folded.push_back({heat[idx], best_rank[idx], (int32_t) l, (int32_t) e});
+        }
+    }
+    std::sort(folded.begin(), folded.end(), [](const Entry& a, const Entry& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.first_rank != b.first_rank) return a.first_rank < b.first_rank;
+        return a.l != b.l ? a.l < b.l : a.e < b.e;
+    });
+    profile.clear();
+    profile.reserve(folded.size());
+    for (const Entry& x : folded) profile.emplace_back(x.l, x.e);
 }
 
 static bool can_halve_ff(const ExpertLayout& full) {

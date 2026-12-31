@@ -25,16 +25,17 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
         // share at which the CPU and the GPU's streaming end together.  "Outside" is the cache's own table, not
         // the residency of this read: the slots a read lends, and which lent experts keep a RAM copy, follow its
         // loan (its chunk, the K/V mode's staging), and the CPU rounds an expert differently from the GPU.
+        const int64_t wl = lay.canon_layer(l);
         std::vector<std::pair<int32_t, int32_t>> cand;   // (rows, expert)
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
-            if (c == 0 || (m.cache && m.cache->slot_of(l, e) >= 0) || (!on_peer.empty() && on_peer[(size_t) e]) ||
-                (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)))
+            if (c == 0 || (m.cache && m.cache->slot_of(wl, e) >= 0) || (!on_peer.empty() && on_peer[(size_t) e]) ||
+                (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(wl, e)))
                 continue;
             ++n_stream;
             int fd = -1;
             uint64_t fo = 0;
-            if (c <= basalt::kernels::cpu::MAXT && (m.src->pinned(l, e) || !m.src->file_extent(l, e, fd, fo)))
+            if (c <= basalt::kernels::cpu::MAXT && (m.src->pinned(wl, e) || !m.src->file_extent(wl, e, fd, fo)))
                 cand.emplace_back(c, e);
         }
         std::sort(cand.begin(), cand.end());
@@ -76,7 +77,8 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         const int64_t r0c = T * K - rows_cpu;
         m.cpu_inputs.group((size_t) T, src_h + r0c, (size_t) rows_cpu);
         const size_t inputs = m.cpu_inputs.tokens.size();
-        const basalt::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
+        const int64_t wl = lay.canon_layer(l);
+        const basalt::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) wl];
         namespace kc = basalt::kernels::cpu;
         const bool q2 = kc::q2_native_kernels(cf.gu_type);
         if (q2 && m.cpu_actq.size() < inputs) m.cpu_actq.resize(inputs);
@@ -84,19 +86,19 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         if (!q2 && m.cpu_nact.size() < inputs * act_stride) m.cpu_nact.resize(inputs * act_stride);
         // the jobs are built here: the source's blob() is not for two threads at once
         m.cpu_jobs.clear();
-        const bool per_exp = lay.has_per_expert(l);
+        const bool per_exp = lay.has_per_expert(wl);
         auto per_fmts = std::make_shared<std::vector<kc::NativeFmt>>();
         if (per_exp) per_fmts->reserve((size_t) m.g->n_expert);
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             if (!on_cpu[(size_t) e]) continue;
             kc::ExpertJobMulti j;
-            j.blob = m.src->blob(l, e);
+            j.blob = m.src->blob(wl, e);
             if (j.blob == nullptr) { err = "prefill: expert source has no blob"; return false; }
             if (per_exp) {
                 kc::NativeFmt ef;
                 std::string ferr;
-                if (!kc::native_fmt(lay.gu_type(l, e), lay.d_type(l, e), cf.n_embd, cf.n_ff, ef, ferr,
-                                    cf.swiglu_limit, lay.up_type(l, e))) {
+                if (!kc::native_fmt(lay.gu_type(wl, e), lay.d_type(wl, e), cf.n_embd, cf.n_ff, ef, ferr,
+                                    cf.swiglu_limit, lay.up_type(wl, e))) {
                     err = "prefill: " + ferr;
                     return false;
                 }

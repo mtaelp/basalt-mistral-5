@@ -155,11 +155,11 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         }
     }
 
-    // one layer per registration slice, so no expert straddles two registrations.  The arena is one blob
+    // one canonical layer per registration slice, so no expert straddles two registrations.  The arena is one blob
     // longer than the file: a copy of a whole VRAM slot (the largest blob) may then start at any expert.
     std::vector<uint64_t> bounds, loff, lbytes;
     for (int64_t l = 0; l < n_layers; ++l) {
-        bounds.push_back(lay.layer_offset(l));
+        if (!lay.is_alias(l)) bounds.push_back(lay.layer_offset(l));
         loff.push_back(lay.layer_offset(l));
         lbytes.push_back(lay.layer_total_bytes(l));
     }
@@ -226,6 +226,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         LoadPlan arena_plan;
         const int arena_file = arena_plan.file(path, file);
         for (size_t l = 0; l < (size_t) n_layers; ++l) {
+            if (lay.is_alias((int64_t) l)) continue;
             LoadItem it;
             it.file = arena_file;
             it.off = files_in.experts.offset + loff[l];
@@ -308,11 +309,15 @@ bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
+    layer = layout_.canon_layer(layer);
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
     if (slice_bytes_ == 0) return dev_slice_[0] + layout_.blob_offset(layer, expert);
-    // one registration slice per layer
-    if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (layout_.blob_offset(layer, expert) - layout_.layer_offset(layer));
+    // one registration slice per canonical (!is_alias) layer
+    size_t slice_idx = 0;
+    for (int64_t i = 0; i < layer; ++i)
+        if (!layout_.is_alias(i)) ++slice_idx;
+    if (slice_idx >= dev_slice_.size()) return nullptr;
+    return dev_slice_[slice_idx] + (layout_.blob_offset(layer, expert) - layout_.layer_offset(layer));
 }
 
 const uint8_t* ArenaExpertSource::resident_blob(int64_t layer, int64_t expert) const {

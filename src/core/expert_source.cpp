@@ -92,7 +92,10 @@ bool make_cache_complement_plan(
     }
 
     offsets.assign(count, kNoCacheComplement);
+    const auto& g_lay = basalt::kernels::cpu::expert_layout();
+    const bool check_alias = g_lay.has_aliases && g_lay.n_layers == n_layers;
     for (int64_t layer = 0; layer < n_layers; ++layer) {
+        if (check_alias && g_lay.is_alias(layer)) continue;
         const uint64_t blob_bytes = layer_blob_bytes[(size_t) layer];
         for (int64_t expert = 0; expert < n_expert; ++expert) {
             const size_t index = (size_t) layer * (size_t) n_expert + (size_t) expert;
@@ -262,6 +265,25 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     for (int64_t layer = 0; layer < n_layers; ++layer) {
         const size_t i = (size_t) layer;
         const uint64_t bytes = layout.bytes[i];
+        if (layout.is_alias(layer)) {
+            const int64_t cl = layout.canon_layer(layer);
+            if (cl < 0 || cl >= layer || layout.offset[i] != layout.offset[(size_t) cl] || bytes == 0 ||
+                bytes != layout.bytes[(size_t) cl]) {
+                err = "FileExpertSource: the native expert layout alias is invalid at layer " + std::to_string(layer);
+                return false;
+            }
+            layer_offsets[i] = layout.offset[i];
+            layer_blob_bytes[i] = bytes;
+            if (per_expert) {
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    expert_bytes[i * (size_t) n_expert + (size_t) e] =
+                        expert_bytes[(size_t) cl * (size_t) n_expert + (size_t) e];
+                    expert_off[i * (size_t) n_expert + (size_t) e] =
+                        expert_off[(size_t) cl * (size_t) n_expert + (size_t) e];
+                }
+            }
+            continue;
+        }
         if (layout.offset[i] != at || bytes == 0 || (!layout.has_per_expert(layer) && bytes != (uint64_t) layout.fmt[i].bytes)) {
             err = "FileExpertSource: the native expert layout is invalid at layer " + std::to_string(layer);
             return false;
@@ -527,8 +549,11 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
 }
 
 uint64_t FileExpertSource::expert_bytes() const {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const bool check_alias = lay.has_aliases && lay.n_layers == n_layers_;
     uint64_t total = 0;
     for (int64_t l = 0; l < n_layers_; ++l) {
+        if (check_alias && lay.is_alias(l)) continue;
         if (expert_bytes_.empty()) total += layer_blob_bytes_[(size_t) l] * (uint64_t) n_expert_;
         else
             for (int64_t e = 0; e < n_expert_; ++e) total += expert_bytes_[(size_t) l * (size_t) n_expert_ + (size_t) e];
@@ -537,6 +562,7 @@ uint64_t FileExpertSource::expert_bytes() const {
 }
 
 bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
+    layer = basalt::kernels::cpu::expert_layout().canon_layer(layer);
     if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -559,6 +585,7 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 }
 
 bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
+    layer = basalt::kernels::cpu::expert_layout().canon_layer(layer);
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr || !file_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -571,6 +598,7 @@ bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint6
 }
 
 const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) const {
+    layer = basalt::kernels::cpu::expert_layout().canon_layer(layer);
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t i = (size_t) layer;
     if (i >= layer_offsets_.size() || i >= layer_blob_bytes_.size()) return nullptr;
@@ -608,6 +636,7 @@ const uint8_t* FileExpertSource::host_at(uint64_t off, uint64_t bytes) const {
 }
 
 const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
+    layer = basalt::kernels::cpu::expert_layout().canon_layer(layer);
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = blob_bytes_at(layer, expert);
@@ -635,6 +664,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
 }
 
 const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) const {
+    layer = basalt::kernels::cpu::expert_layout().canon_layer(layer);
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (complement_offsets_[index] != kNoComplement)
@@ -674,6 +704,7 @@ struct FileExpertSource::AdviseWorker {
 };
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
+    layer = basalt::kernels::cpu::expert_layout().canon_layer(layer);
     if (ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
     std::lock_guard<std::mutex> wg(advise_mu_);
     if (base_ == nullptr) return;
@@ -688,6 +719,7 @@ void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) 
 }
 
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
+    layer = basalt::kernels::cpu::expert_layout().canon_layer(layer);
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (index >= complement_offsets_.size() || complement_offsets_[index] == kNoComplement) return false;
@@ -704,6 +736,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
 }
 
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {
+    layer = basalt::kernels::cpu::expert_layout().canon_layer(layer);
     if (!pinned(layer, expert)) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t off = complement_offsets_[index];

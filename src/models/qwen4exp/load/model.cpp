@@ -91,6 +91,7 @@ int model(Context& context) {
     std::set<std::string> skip;
     if (!arena_skip(o.native_shards, context.model_file->meta(), pack_files, skip, err)) return fatal_start_error(err);
     std::vector<std::pair<int32_t, int32_t>> profile;
+    std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     double peer_hot_share = 0;   // the peer's share of the hot pairs the profile was reordered for (0: none)
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
@@ -116,6 +117,14 @@ int model(Context& context) {
                                                            g.n_expert, profile, pslots, err)) {
             return fatal_start_error(err);
         }
+        if (!o.expert_profile_save.empty()) profile_loaded = profile;
+        const auto& lay_prof = basalt::kernels::cpu::expert_layout();
+        if (lay_prof.has_aliases) {
+            const size_t before = profile.size();
+            basalt::kernels::cpu::fold_aliased_profile(lay_prof, profile);
+            basalt::log::info("basalt generate", "looped-layer deduplication: folded %zu profile pairs -> %zu unique canonical experts (%lld of %lld unique layers)",
+                              before, profile.size(), (long long) lay_prof.unique_layers(), (long long) g.n_layers);
+        }
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the file).
         // `--expert-cache 0` means auto: the profile ranks every pair.
         if (o.expert_cache == 0) o.expert_cache = -1;
@@ -133,10 +142,6 @@ int model(Context& context) {
         basalt::log::info("basalt generate", "profile %s: %zu ranked pairs, built for %lld slots",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
     }
-    // the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only CUDA0's pairs
-    // in `profile` below).  Empty without --expert-profile-save.
-    std::vector<std::pair<int32_t, int32_t>> profile_loaded;
-    if (!o.expert_profile_save.empty()) profile_loaded = profile;
 
     if (context.tp != nullptr && context.tp->active) context.tp->g_full = g;
     context.g = &g;

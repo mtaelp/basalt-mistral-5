@@ -106,26 +106,27 @@ bool Prefill::Run::Chunk::start_stream() {
         if (m.tp_sync != nullptr) return true;   // tensor mode: every expert half stays in VRAM
         std::vector<Stager::Job> js;
         for (int64_t l = c_lb; l < c_le; ++l) {
+            const int64_t wl = lay0.canon_layer(l);
             seq_start[(size_t) l] = seq.size();
             for (int32_t e = 0; e < m.g->n_expert; ++e) {
-                if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-                if (ppc && ppc->peer && ppc->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
+                if (m.host_res && m.cache && m.host_res[(size_t) wl * m.g->n_expert + e] >= 0) continue;
+                if (ppc && ppc->peer && ppc->peer->has(wl, e)) continue;   // multi-GPU: computed on (or read from) the peer
                 int job = -1;
                 const uint8_t* b = nullptr;
-                if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)) {   // no host copy: from the peer
-                    seq.push_back({(int32_t) l, e, nullptr, -1, m.ring_peer->slot_ptr(l, e)});
+                if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(wl, e)) {   // no host copy: from the peer
+                    seq.push_back({(int32_t) l, e, nullptr, -1, m.ring_peer->slot_ptr(wl, e)});
                     continue;
                 }
-                if (const uint8_t* rp = remote_blob(l, e)) {   // no pinned host copy: from the other card's cache
+                if (const uint8_t* rp = remote_blob(wl, e)) {   // no pinned host copy: from the other card's cache
                     seq.push_back({(int32_t) l, e, nullptr, -1, rp});
                     continue;
                 }
                 {
-                    b = m.src->blob(l, e);
+                    b = m.src->blob(wl, e);
                     if (!b) { err = "prefill: expert source has no blob"; return false; }
-                    if (!m.src->pinned(l, e)) {
+                    if (!m.src->pinned(wl, e)) {
                         job = (int) js.size();
-                        js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_size(l, e)));
+                        js.push_back(make_job(*m.src, wl, e, b, (size_t) lay0.blob_size(wl, e)));
                     }
                 }
                 seq.push_back({(int32_t) l, e, b, job, nullptr});

@@ -17,7 +17,8 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
     peer_now = use_mmq && !order_peer.empty();
     if (!peer_now) return true;
     PeerPrefill& P = *ppc;
-    const auto& f = lay.fmt[(size_t) l];
+    const int64_t wl = lay.canon_layer(l);
+    const auto& f = lay.fmt[(size_t) wl];
     std::vector<PeerShare::Expert> ex;
     PeerShare::Layer L;
     L.gu_type = mmq_gt;
@@ -32,7 +33,7 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         const int32_t e = order_peer[j];
         const int64_t c = m.cnt[(size_t) e];
         PeerShare::Expert x;
-        x.blob = P.peer->slot_ptr(l, e);
+        x.blob = P.peer->slot_ptr(wl, e);
         x.on_peer = true;
         x.tok = src_h + m.off[(size_t) e];
         if (peer_reduce) x.pair = m.ids_host.data() + m.off[(size_t) e];

@@ -83,12 +83,14 @@ int resident_plan(Context& context) {
         if (srcp == nullptr || o.prefill_chunk <= 0) return;
         uint64_t pinned = 0, total = 0;
         const auto& lay = basalt::kernels::cpu::expert_layout();
-        for (int64_t l = 0; l < g.n_layers; ++l)
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (lay.is_alias(l)) continue;
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const uint64_t b = lay.blob_size(l, e);
                 total += b;
                 if (srcp->pinned(l, e)) pinned += b;
             }
+        }
         basalt::prefill::Prefill::set_pinned_share(total ? (double) pinned / (double) total : 1.0);
     };
     measure_pinned_share();

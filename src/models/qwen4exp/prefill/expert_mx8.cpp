@@ -75,6 +75,7 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
     const size_t per = (size_t) std::min<int>(mxfp8::kTableMax, std::max(1, m.ring / 3));
     size_t k = seq_start[(size_t) l];
     const size_t kend = seq_start[(size_t) l + 1];
+    const int64_t wl = lay.canon_layer(l);
     for (int32_t e = 0; e < E;) {
         mxfp8::BlobTable t;
         const int32_t e0 = e;
@@ -85,7 +86,7 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
                 t.blob[e - e0] = m.stage_dev[k % (size_t) m.ring];
                 ++k;
             } else {
-                const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) l * (size_t) E + (size_t) e] : -1;
+                const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) wl * (size_t) E + (size_t) e] : -1;
                 if (rs < 0) {
                     err = "prefill: an expert is neither resident nor streamed";
                     return false;

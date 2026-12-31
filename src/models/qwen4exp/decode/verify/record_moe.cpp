@@ -87,9 +87,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
         adapt_experts(l, tty, native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type), gs, gn, gd, h16, dst_buf);
     };
+    const int64_t wl = lay.canon_layer(l);
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(l, 19);
-        const auto& f = lay.fmt[(size_t) l];
+        const auto& f = lay.fmt[(size_t) wl];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         // the grouped call's activation: the layer input's float rows (the route kernel's xm) or the q8_1 rows, by the
         // layer's activation kind (as native_expert_act_rows)
@@ -101,7 +102,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             tiles(P->ptr, P->start, P->counts, P->dst, P->tok, parts_out);
         } else if (glue_on) {
             DmGlueArgs ga;
-            ga.ids = v_.ids_; ga.ptab = v_.dm_->ptab0 + l * g.n_expert;
+            ga.ids = v_.ids_; ga.ptab = v_.dm_->ptab0 + wl * g.n_expert;
             ga.n_tok = n; ga.k = (int) K; ga.n_expert = (int) g.n_expert;
             ga.plan = P; ga.xq = v_.nat_xq_;
             { ga.ring_on = true; ga.ring = glue_ring; }
@@ -222,7 +223,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                     const WeightRef* w = nv.get(nm);
                     if (w != nullptr) add(w->data, w->bytes);
                 }
-                pf.ids = v_.ids_; pf.n_ids = n * (int) K; pf.n_expert = (int) g.n_expert; pf.ptab = v_.dm_->ptab0 + l * g.n_expert;
+                pf.ids = v_.ids_; pf.n_ids = n * (int) K; pf.n_expert = (int) g.n_expert; pf.ptab = v_.dm_->ptab0 + wl * g.n_expert;
             }
             cudaEventRecord(v_.lz_fork_, cs);
             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);

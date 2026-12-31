@@ -30,13 +30,14 @@ bool Prefill::Run::Chunk::copy_ahead(int64_t L) {
         m.ahead_ev = nullptr;
         return true;
     }
+    const int64_t wL = lay0.canon_layer(L);
     std::vector<std::pair<int32_t, int32_t>> want;   // (-rows, expert)
     for (int32_t e = 0; e < (int32_t) m.g->n_expert; ++e) {
         const int32_t c = m.guess_rows[(size_t) e];
-        if (c <= basalt::kernels::cpu::MAXT || m.host_res[(size_t) L * m.g->n_expert + e] >= 0) continue;
-        if (ppc && ppc->peer && ppc->peer->has(L, e)) continue;
-        if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(L, e)) continue;
-        if (!m.src->pinned(L, e)) continue;
+        if (c <= basalt::kernels::cpu::MAXT || m.host_res[(size_t) wL * m.g->n_expert + e] >= 0) continue;
+        if (ppc && ppc->peer && ppc->peer->has(wL, e)) continue;
+        if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(wL, e)) continue;
+        if (!m.src->pinned(wL, e)) continue;
         want.emplace_back(-c, e);
     }
     std::sort(want.begin(), want.end());
@@ -51,10 +52,10 @@ bool Prefill::Run::Chunk::copy_ahead(int64_t L) {
     int k = 0;
     for (size_t i = 0; i < want.size() && k < ahead_n; ++i) {
         const int32_t e = want[i].second;
-        const uint8_t* bl = m.src->blob(L, e);
+        const uint8_t* bl = m.src->blob(wL, e);
         if (bl == nullptr) continue;
         const int sl = STAGE + b * ahead_n + k++;
-        if (!stage(sl, {(int32_t) L, e, bl, -1, nullptr}, (size_t) lay0.blob_size(L, e), false, err)) return false;
+        if (!stage(sl, {(int32_t) L, e, bl, -1, nullptr}, (size_t) lay0.blob_size(wL, e), false, err)) return false;
         slot_of[(size_t) e] = sl;
         ++owner.stats_.experts_streamed;
         ++owner.stats_.experts_dma;

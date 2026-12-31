@@ -15,8 +15,9 @@ using namespace detail;
 // The blob of the expert order[j] holds where the dequantizer can read it, or null when it must be streamed
 const uint8_t* Prefill::Run::Chunk::Experts::Group::resident_blob(size_t j) {
     const int32_t e = order[j];
-    const int32_t rs = m.host_res ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
-    return rs >= 0 && m.cache ? m.cache->device_slot(rs) : (m.ring_peer ? m.ring_peer->slot_ptr(l, e) : nullptr);
+    const int64_t wl = lay.canon_layer(l);
+    const int32_t rs = m.host_res ? m.host_res[(size_t) wl * m.g->n_expert + e] : -1;
+    return rs >= 0 && m.cache ? m.cache->device_slot(rs) : (m.ring_peer ? m.ring_peer->slot_ptr(wl, e) : nullptr);
 }
 
 bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* blob_dev, int slot) {

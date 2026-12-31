@@ -455,16 +455,17 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                                                          (int) N, (int) g.ffn_width()));
     // the gate those rows give is applied by post's combine where that is a launch of its own (its last branch)
     sh_gate_late = sh_pair && !dm && v_.tp_sync_ == nullptr && n > 1 && !comb_next(l);
+    const int64_t wl = basalt::kernels::cpu::expert_layout().canon_layer(l);
     if (routed) {
     } else if (router_multi) {
         try {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
             ResidentPlanArgs pa;
             if (route_planned) {
-                pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
+                pa.res = v_.hits_.d_res + wl * g.n_expert; pa.n_expert = (int) g.n_expert;
                 pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
-                pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
+                pa.tally = v_.tally_ != nullptr ? v_.tally_ + wl * g.n_expert : nullptr;
             }
             if (sh_pair && route_planned && v_.route_done_ != nullptr && native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) {
                 native_router_pair_plan_2048(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_,
@@ -494,9 +495,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     if (dm && (v_.route_prior_ > 0.0f || v_.route_tail_skip_ > 0) && n * (int) K <= kDmCap) {   // opt-in routing changes
         ResidentTabs held;
-        held.add(v_.dm_->res0 + l * g.n_expert);
-        if (v_.dm_->pdev >= 0) held.add(v_.dm_->res1 + l * g.n_expert);
-        for (const DecMoe::XPeer& x : v_.dm_->xp) held.add(x.res + l * g.n_expert);
+        held.add(v_.dm_->res0 + wl * g.n_expert);
+        if (v_.dm_->pdev >= 0) held.add(v_.dm_->res1 + wl * g.n_expert);
+        for (const DecMoe::XPeer& x : v_.dm_->xp) held.add(x.res + wl * g.n_expert);
         PdlScope pt(false);
         try {
             if (v_.route_prior_ > 0.0f && NE == 512 && K == 10)   // the selection again, biased toward the held experts
@@ -519,9 +520,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
         DmRouteArgs ra;
         ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;
-        ra.n_expert = (int) g.n_expert; ra.layer = (int) l;
-        ra.res0 = v_.dm_->res0 + l * g.n_expert;
-        ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
+        ra.n_expert = (int) g.n_expert; ra.layer = (int) wl;
+        ra.res0 = v_.dm_->res0 + wl * g.n_expert;
+        ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + wl * g.n_expert : nullptr;
         ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
         ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
         const int64_t r = l - v_.lb_;
@@ -533,7 +534,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.n_x = (int) v_.dm_->xp.size();
         for (int q = 0; q < ra.n_x; ++q) {
             const DecMoe::XPeer& x = v_.dm_->xp[(size_t) q];
-            ra.xres[q] = x.res + l * g.n_expert;
+            ra.xres[q] = x.res + wl * g.n_expert;
             ra.xring_m[q] = x.m_ring + r;
             ra.xseq_m[q] = x.m_w;
         }
@@ -541,7 +542,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
-        ra.peer_f32 = basalt::kernels::cpu::expert_layout().fmt[(size_t) l].gu_act == basalt::kernels::cpu::kNativeActF32;
+        ra.peer_f32 = basalt::kernels::cpu::expert_layout().fmt[(size_t) wl].gu_act == basalt::kernels::cpu::kNativeActF32;
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
@@ -564,17 +565,17 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (!glue_on) dec_moe_route(ra, cs);
     } else if (route_planned) {
     } else if (v_.ar_on()) {
-        resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
+        resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + wl * g.n_expert, (int) g.n_expert,
                       v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
                       v_.plan_, (long long) v_.max_t_ * K, nullptr, 0, cs,
-                      v_.m_plan_err_, v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr);
+                      v_.m_plan_err_, v_.tally_ != nullptr ? v_.tally_ + wl * g.n_expert : nullptr);
     } else {
         if (v_.device_plan_)   // every routed expert resident: this group's plan without the host
-            resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
+            resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + wl * g.n_expert, (int) g.n_expert,
                           v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
                           v_.plan_, (long long) v_.max_t_ * K, v_.skip_,
                           (uint32_t) (l - v_.lb_ + 1), cs);
-        const int32_t* layer_res = v_.hits_.d_res != nullptr ? (v_.hits_.d_res + l * g.n_expert) : nullptr;
+        const int32_t* layer_res = v_.hits_.d_res != nullptr ? (v_.hits_.d_res + wl * g.n_expert) : nullptr;
         doorbell_publish_res(xm, v_.ids_, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                              v_.m_x_, v_.m_ids_, v_.m_seq_, cs);
     }

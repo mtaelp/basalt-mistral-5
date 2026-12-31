@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -75,6 +76,16 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
         return l < layer_lo || l >= layer_hi;
     };
+    auto aliased_in_range = [&](const std::string& name) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        if (!lay.has_aliases || name.rfind("blk.", 0) != 0 || name.find("ple") != std::string::npos) return false;
+        const long l = std::strtol(name.c_str() + 4, nullptr, 10);
+        if (!lay.is_alias(l)) return false;
+        const int64_t cl = lay.canon_layer(l);
+        if (layer_hi >= 0 && (cl < layer_lo || cl >= layer_hi)) return false;
+        if (g_layer_lb >= 0 && (cl < g_layer_lb || cl >= g_layer_le)) return false;
+        return true;
+    };
     out = 0;
     try {
         for (const auto& path : shards) {
@@ -82,6 +93,7 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name) || g_elsewhere.count(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
+                if (aliased_in_range(tensor.name)) continue;
                 if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
@@ -112,7 +124,9 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
                 const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
                                                                                  (int) tensor.shape[1]);
                 const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
-                if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) per_layer[(size_t) l] += bytes;
+                if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) {
+                    if (!basalt::kernels::cpu::expert_layout().is_alias(l)) per_layer[(size_t) l] += bytes;
+                }
                 else shared += bytes;
             }
         }
@@ -161,6 +175,20 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
         std::vector<Pending> pending;
+        std::vector<std::pair<WeightRef*, std::string>> alias_refs;
+        const auto& lay_alias = basalt::kernels::cpu::expert_layout();
+        auto canon_tensor_name = [&](const std::string& name, std::string& canon_out) -> bool {
+            if (!lay_alias.has_aliases || name.rfind("blk.", 0) != 0 || name.find("ple") != std::string::npos) return false;
+            const char* dot = std::strchr(name.c_str() + 4, '.');
+            if (dot == nullptr) return false;
+            const long l = std::strtol(name.c_str() + 4, nullptr, 10);
+            if (!lay_alias.is_alias(l)) return false;
+            const int64_t cl = lay_alias.canon_layer(l);
+            if (layer_hi >= 0 && (cl < layer_lo || cl >= layer_hi)) return false;
+            if (g_layer_lb >= 0 && (cl < g_layer_lb || cl >= g_layer_le)) return false;
+            canon_out = "blk." + std::to_string(cl) + std::string(dot);
+            return true;
+        };
         std::set<std::string> seen;
         // the bytes the uploads below will write (for the progress lines)
         uint64_t plan_total = 0;
@@ -259,6 +287,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (role == LoadRole::Required) err = refuse_settings(err);
                     return false;
                 }
+                std::string canon_name;
+                if (canon_tensor_name(tensor.name, canon_name)) {
+                    alias_refs.emplace_back(&ref, std::move(canon_name));
+                    continue;
+                }
                 const auto bytes = basalt::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
                 void* where = nullptr;
@@ -309,6 +342,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             item.ref->native_q8_1 = scratch.get();
             weights_.push_back(item.data);
             if (item.owned) allocs_.push_back(item.owned.release());
+        }
+        for (auto& [aref, cname] : alias_refs) {
+            auto cfound = table.table_.find(cname);
+            if (cfound == table.table_.end() || cfound->second.native_data == nullptr) {
+                err = "native dense: canonical matrix missing for aliased tensor " + cname;
+                return false;
+            }
+            aref->native_data = cfound->second.native_data;
+            aref->native_type = cfound->second.native_type;
+            aref->native_q8_1 = cfound->second.native_q8_1;
         }
         if (slab) allocs_.push_back(slab.release());
         scratch_ = scratch.release();

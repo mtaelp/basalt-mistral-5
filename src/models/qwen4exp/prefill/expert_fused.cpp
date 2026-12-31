@@ -25,6 +25,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
     const size_t per = (size_t) std::max(1, m.ring / 3);
     size_t k = seq_start[(size_t) l];
     const size_t kend = seq_start[(size_t) l + 1];
+    const int64_t wl = lay.canon_layer(l);
     for (int32_t e = 0; e < m.g->n_expert;) {
         fused::Batch b;
         b.e0 = e;
@@ -35,7 +36,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
                 b.blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                 ++k;
             } else {                  // not streamed: resident (the walk streams all others)
-                const int32_t rs = m.host_res ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
+                const int32_t rs = m.host_res ? m.host_res[(size_t) wl * m.g->n_expert + e] : -1;
                 if (rs < 0) {
                     err = "prefill: an expert is neither resident nor streamed";
                     return false;
